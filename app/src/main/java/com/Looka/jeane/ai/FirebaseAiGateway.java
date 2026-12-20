@@ -1,0 +1,463 @@
+package com.Looka.jeane.ai;
+
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+import com.Looka.jeane.core.AppLanguage;
+import com.google.common.util.concurrent.FutureCallback;
+import com.google.common.util.concurrent.Futures;
+import com.google.common.util.concurrent.ListenableFuture;
+import com.google.firebase.ai.FirebaseAI;
+import com.google.firebase.ai.GenerativeModel;
+import com.google.firebase.ai.java.ChatFutures;
+import com.google.firebase.ai.java.GenerativeModelFutures;
+import com.google.firebase.ai.type.Content;
+import com.google.firebase.ai.type.GenerateContentResponse;
+import com.google.firebase.ai.type.GenerationConfig;
+import com.google.firebase.ai.type.GenerativeBackend;
+import com.google.firebase.ai.type.QuotaExceededException;
+import com.google.firebase.ai.type.RequestTimeoutException;
+import com.google.firebase.ai.type.ServerException;
+import com.google.firebase.ai.type.ThinkingConfig;
+import com.google.firebase.ai.type.ThinkingLevel;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
+
+/**
+ * Firebase AI Logic implementation of {@link AiGateway}.
+ * Uses lazy model initialization, split-timeout failover from
+ * gemini-4-hydrogen (LOW) to gemini-3.5-flash-lite (MINIMAL),
+ * capped multi-turn history, and transparent error propagation.
+ *
+ * Pure Java, no lambdas.
+ */
+public class FirebaseAiGateway implements AiGateway {
+
+    private static final String TAG = "FirebaseAiGateway";
+
+    private static final String PRIMARY_MODEL = "gemini-4-hydrogen";
+    private static final String FALLBACK_MODEL = "gemini-3.5-flash-lite";
+
+    private static final long PRIMARY_TIMEOUT_MS = 25000L;
+    private static final long FALLBACK_TIMEOUT_MS = 35000L;
+    private static final int MAX_HISTORY_MESSAGES = 16;
+
+    private static final Pattern TRANSIENT_HTTP_STATUS = Pattern.compile("\\b(?:429|503|504)\\b");
+    private static final Pattern NON_TRANSIENT_HTTP_STATUS = Pattern.compile("\\b(?:400|401|403)\\b");
+    private static final String[] TRANSIENT_SERVER_PHRASES = new String[]{
+        "unavailable",
+        "overloaded",
+        "high demand",
+        "resource exhausted",
+        "resource_exhausted",
+        "quota",
+        "rate limit",
+        "too many requests",
+        "deadline exceeded"
+    };
+
+    private static final String SYSTEM_PROMPT =
+        "You are JEANNE, a calm, friendly, intelligent voice assistant created for Looka. "
+        + "Always reply naturally in the exact language the user used (Arabic, English, or Japanese). "
+        + "Keep replies concise, clear, and conversational so they sound natural when spoken aloud by TTS. "
+        + "Do not use markdown formatting such as asterisks, bold markers, bullet symbols, headings, or code fences unless explicitly asked for code. "
+        + "If you do not know something, say so honestly.";
+
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService callbackExecutor = Executors.newSingleThreadExecutor(
+        new DaemonThreadFactory("jeanne-ai-cb")
+    );
+    private final ScheduledExecutorService timeoutExecutor = Executors.newSingleThreadScheduledExecutor(
+        new DaemonThreadFactory("jeanne-ai-timeout")
+    );
+
+    private final List<Content> history = new ArrayList<Content>();
+    private final AtomicInteger requestCounter = new AtomicInteger(0);
+
+    private volatile GenerativeModel primaryModel;
+    private volatile GenerativeModel fallbackModel;
+    private volatile ListenableFuture<GenerateContentResponse> activeFuture;
+    private volatile ScheduledFuture<?> activeTimeout;
+
+    private static final class DaemonThreadFactory implements ThreadFactory {
+        private final String name;
+
+        DaemonThreadFactory(String name) {
+            this.name = name;
+        }
+
+        @Override
+        public Thread newThread(Runnable r) {
+            Thread t = new Thread(r, name);
+            t.setDaemon(true);
+            return t;
+        }
+    }
+
+    private synchronized GenerativeModel getPrimaryModel() {
+        if (primaryModel == null) {
+            // gemini-4-hydrogen defaults to HIGH and rejects MINIMAL with HTTP 400.
+            primaryModel = createModel(PRIMARY_MODEL, ThinkingLevel.LOW);
+        }
+        return primaryModel;
+    }
+
+    private synchronized GenerativeModel getFallbackModel() {
+        if (fallbackModel == null) {
+            fallbackModel = createModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL);
+        }
+        return fallbackModel;
+    }
+
+    private GenerativeModel createModel(String modelName, ThinkingLevel level) {
+        ThinkingConfig thinkingConfig = new ThinkingConfig.Builder()
+            .setThinkingLevel(level)
+            .build();
+
+        GenerationConfig generationConfig = new GenerationConfig.Builder()
+            .setThinkingConfig(thinkingConfig)
+            .build();
+
+        Content systemInstruction = new Content.Builder()
+            .setRole("system")
+            .addText(SYSTEM_PROMPT)
+            .build();
+
+        return FirebaseAI.getInstance(GenerativeBackend.googleAI()).generativeModel(
+            modelName,
+            generationConfig,
+            null,
+            null,
+            null,
+            systemInstruction
+        );
+    }
+
+    @Override
+    public void ask(final String userMessage, final AppLanguage language, final AiCallback callback) {
+        final AppLanguage targetLang = language != null ? language : AppLanguage.ARABIC;
+        if (userMessage == null || userMessage.trim().isEmpty()) {
+            deliverError(callback, buildEmptyInputError(targetLang));
+            return;
+        }
+
+        cancelActive();
+        final int requestId = requestCounter.incrementAndGet();
+        final String trimmedMessage = userMessage.trim();
+        final List<Content> historySnapshot;
+        synchronized (history) {
+            historySnapshot = new ArrayList<Content>(history);
+        }
+
+        try {
+            GenerativeModel model = getPrimaryModel();
+            runAttempt(
+                requestId,
+                model,
+                PRIMARY_TIMEOUT_MS,
+                false,
+                historySnapshot,
+                trimmedMessage,
+                targetLang,
+                callback
+            );
+        } catch (Throwable t) {
+            Log.e(TAG, "Failed to initialize primary Firebase AI model", t);
+            deliverError(callback, buildUserError(t, targetLang));
+        }
+    }
+
+    private void runAttempt(
+        final int requestId,
+        final GenerativeModel model,
+        final long timeoutMs,
+        final boolean isFallback,
+        final List<Content> historySnapshot,
+        final String userMessage,
+        final AppLanguage targetLang,
+        final AiCallback callback
+    ) {
+        if (requestId != requestCounter.get()) {
+            return;
+        }
+
+        final AtomicBoolean completed = new AtomicBoolean(false);
+        final Content userContent = new Content.Builder()
+            .setRole("user")
+            .addText(userMessage)
+            .build();
+
+        final ListenableFuture<GenerateContentResponse> future;
+        try {
+            GenerativeModelFutures modelFutures = GenerativeModelFutures.from(model);
+            ChatFutures chat = modelFutures.startChat(historySnapshot);
+            future = chat.sendMessage(userContent);
+        } catch (Throwable t) {
+            if (!isFallback && isTransientFailure(t)) {
+                Log.w(TAG, "Primary model failed immediately with transient error; falling back", t);
+                startFallback(requestId, historySnapshot, userMessage, targetLang, callback);
+                return;
+            }
+            Log.e(TAG, "Failed to start chat request", t);
+            deliverError(callback, buildUserError(t, targetLang));
+            return;
+        }
+
+        activeFuture = future;
+
+        final ScheduledFuture<?> timeoutTask = timeoutExecutor.schedule(new Runnable() {
+            @Override
+            public void run() {
+                if (requestId != requestCounter.get()) {
+                    return;
+                }
+                if (!completed.compareAndSet(false, true)) {
+                    return;
+                }
+                future.cancel(true);
+                if (!isFallback) {
+                    Log.w(TAG, "Primary model timed out after " + timeoutMs + "ms; falling back to " + FALLBACK_MODEL);
+                    startFallback(requestId, historySnapshot, userMessage, targetLang, callback);
+                } else {
+                    Log.e(TAG, "Fallback model timed out after " + timeoutMs + "ms");
+                    deliverError(callback, buildTimeoutError(targetLang));
+                }
+            }
+        }, timeoutMs, TimeUnit.MILLISECONDS);
+
+        activeTimeout = timeoutTask;
+
+        Futures.addCallback(future, new FutureCallback<GenerateContentResponse>() {
+            @Override
+            public void onSuccess(GenerateContentResponse result) {
+                timeoutTask.cancel(false);
+                if (requestId != requestCounter.get()) {
+                    return;
+                }
+                if (!completed.compareAndSet(false, true)) {
+                    return;
+                }
+                clearActiveRefs(future, timeoutTask);
+
+                String reply = result != null ? result.getText() : null;
+                if (reply == null || reply.trim().isEmpty()) {
+                    deliverError(callback, buildEmptyReplyError(targetLang));
+                    return;
+                }
+
+                final String cleanReply = reply.trim();
+                appendHistory(userMessage, cleanReply);
+                AppLanguage replyLang = AppLanguage.detectFromText(cleanReply, targetLang);
+                deliverSuccess(callback, cleanReply, replyLang);
+            }
+
+            @Override
+            public void onFailure(Throwable t) {
+                timeoutTask.cancel(false);
+                if (requestId != requestCounter.get()) {
+                    return;
+                }
+                if (!completed.compareAndSet(false, true)) {
+                    return;
+                }
+                clearActiveRefs(future, timeoutTask);
+
+                if (!isFallback && isTransientFailure(t)) {
+                    Log.w(TAG, "Primary model hit transient error; falling back to " + FALLBACK_MODEL, t);
+                    startFallback(requestId, historySnapshot, userMessage, targetLang, callback);
+                    return;
+                }
+
+                Log.e(TAG, "Firebase AI generation failed (fallback=" + isFallback + ")", t);
+                deliverError(callback, buildUserError(t, targetLang));
+            }
+        }, callbackExecutor);
+    }
+
+    private void startFallback(
+        final int requestId,
+        final List<Content> historySnapshot,
+        final String userMessage,
+        final AppLanguage targetLang,
+        final AiCallback callback
+    ) {
+        if (requestId != requestCounter.get()) {
+            return;
+        }
+        try {
+            GenerativeModel model = getFallbackModel();
+            runAttempt(
+                requestId,
+                model,
+                FALLBACK_TIMEOUT_MS,
+                true,
+                historySnapshot,
+                userMessage,
+                targetLang,
+                callback
+            );
+        } catch (Throwable t) {
+            Log.e(TAG, "Failed to initialize fallback Firebase AI model", t);
+            deliverError(callback, buildUserError(t, targetLang));
+        }
+    }
+
+    private void clearActiveRefs(ListenableFuture<GenerateContentResponse> future, ScheduledFuture<?> timeout) {
+        if (activeFuture == future) {
+            activeFuture = null;
+        }
+        if (activeTimeout == timeout) {
+            activeTimeout = null;
+        }
+    }
+
+    private void appendHistory(String userMessage, String modelReply) {
+        synchronized (history) {
+            history.add(new Content.Builder().setRole("user").addText(userMessage).build());
+            history.add(new Content.Builder().setRole("model").addText(modelReply).build());
+            while (history.size() > MAX_HISTORY_MESSAGES) {
+                history.remove(0);
+                if (!history.isEmpty()) {
+                    history.remove(0);
+                }
+            }
+        }
+    }
+
+    @Override
+    public void cancelActive() {
+        requestCounter.incrementAndGet();
+        ScheduledFuture<?> timeout = activeTimeout;
+        activeTimeout = null;
+        if (timeout != null) {
+            timeout.cancel(false);
+        }
+        ListenableFuture<GenerateContentResponse> future = activeFuture;
+        activeFuture = null;
+        if (future != null) {
+            future.cancel(true);
+        }
+    }
+
+    @Override
+    public void clearHistory() {
+        cancelActive();
+        synchronized (history) {
+            history.clear();
+        }
+    }
+
+    private boolean isTransientFailure(Throwable throwable) {
+        Throwable cursor = throwable;
+        int depth = 0;
+        while (cursor != null && depth < 6) {
+            if (cursor instanceof RequestTimeoutException
+                    || cursor instanceof QuotaExceededException
+                    || cursor instanceof TimeoutException) {
+                return true;
+            }
+            if (cursor instanceof ServerException) {
+                String message = cursor.getMessage() != null
+                    ? cursor.getMessage().toLowerCase(Locale.ROOT)
+                    : "";
+                if (message.contains("app check") || NON_TRANSIENT_HTTP_STATUS.matcher(message).find()) {
+                    return false;
+                }
+                if (TRANSIENT_HTTP_STATUS.matcher(message).find()) {
+                    return true;
+                }
+                for (int i = 0; i < TRANSIENT_SERVER_PHRASES.length; i++) {
+                    if (message.contains(TRANSIENT_SERVER_PHRASES[i])) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            cursor = cursor.getCause();
+            depth++;
+        }
+        return false;
+    }
+
+    private void deliverSuccess(final AiCallback callback, final String text, final AppLanguage language) {
+        if (callback == null) return;
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                callback.onSuccess(text, language);
+            }
+        });
+    }
+
+    private void deliverError(final AiCallback callback, final String message) {
+        if (callback == null) return;
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                callback.onError(message);
+            }
+        });
+    }
+
+    private String buildEmptyInputError(AppLanguage language) {
+        if (language == AppLanguage.ENGLISH) return "Please say or type something first.";
+        if (language == AppLanguage.JAPANESE) return "先に話すか入力してください。";
+        return "تحدث أو اكتب سؤالك أولاً.";
+    }
+
+    private String buildTimeoutError(AppLanguage language) {
+        if (language == AppLanguage.ENGLISH) return "The AI response timed out. Please try again.";
+        if (language == AppLanguage.JAPANESE) return "応答がタイムアウトしました。もう一度お試しください。";
+        return "انتهت مهلة انتظار رد الذكاء الاصطناعي. حاول مرة أخرى.";
+    }
+
+    private String buildEmptyReplyError(AppLanguage language) {
+        if (language == AppLanguage.ENGLISH) return "The AI returned an empty response.";
+        if (language == AppLanguage.JAPANESE) return "AIからの応答が空でした。";
+        return "عاد الذكاء الاصطناعي برد فارغ.";
+    }
+
+    private String buildUserError(Throwable throwable, AppLanguage language) {
+        String detail = null;
+        if (throwable != null && throwable.getLocalizedMessage() != null
+                && throwable.getLocalizedMessage().trim().length() > 0) {
+            detail = throwable.getLocalizedMessage().trim();
+        } else if (throwable != null && throwable.getCause() != null
+                && throwable.getCause().getLocalizedMessage() != null) {
+            detail = throwable.getCause().getLocalizedMessage().trim();
+        }
+
+        String lower = detail != null ? detail.toLowerCase(Locale.ROOT) : "";
+        if (lower.contains("app check") || lower.contains("403")) {
+            if (language == AppLanguage.ENGLISH) {
+                return "AI access was blocked by App Check (403). " + (detail != null ? detail : "");
+            }
+            if (language == AppLanguage.JAPANESE) {
+                return "App Check によりAI接続が拒否されました (403)。" + (detail != null ? " " + detail : "");
+            }
+            return "تم رفض اتصال الذكاء الاصطناعي بواسطة التحقق الأمني (App Check 403)."
+                + (detail != null ? " " + detail : "");
+        }
+
+        if (detail != null) {
+            if (language == AppLanguage.ENGLISH) return "AI error: " + detail;
+            if (language == AppLanguage.JAPANESE) return "AIエラー: " + detail;
+            return "خطأ في الذكاء الاصطناعي: " + detail;
+        }
+
+        if (language == AppLanguage.ENGLISH) return "Unable to reach AI right now.";
+        if (language == AppLanguage.JAPANESE) return "現在AIに接続できません。";
+        return "تعذر الاتصال بالذكاء الاصطناعي حالياً.";
+    }
+}

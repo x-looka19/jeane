@@ -26,4 +26,14 @@ public final class CommandText {
         }
         return false;
     }
+
+    public static boolean containsAnyPhrase(String normalizedText, String... phrases) {
+        for (String p : phrases) {
+            String clean = normalize(p).trim();
+            if (!clean.isEmpty() && normalizedText.contains(clean)) {
+                return true;
+            }
+        }
+        return false;
+    }
 }

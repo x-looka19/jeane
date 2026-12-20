@@ -1,4 +1,5 @@
 apply plugin: 'com.android.application'
+apply plugin: 'com.google.gms.google-services'
 
 android {
     namespace 'com.Looka.jeane'
@@ -6,10 +7,13 @@ android {
 
     defaultConfig {
         applicationId "com.Looka.jeane"
-        minSdkVersion 14
+        minSdk 24
         targetSdkVersion 29
         versionCode 1
         versionName "1.0"
+    }
+    buildFeatures {
+        buildConfig true
     }
     signingConfigs {
         debugConfig {
@@ -32,4 +36,9 @@ android {
 
 dependencies {
     implementation fileTree(dir: 'libs', include: ['*.jar'])
+    implementation platform('com.google.firebase:firebase-bom:35.3.0')
+    implementation 'com.google.firebase:firebase-ai'
+    implementation 'com.google.firebase:firebase-appcheck-recaptcha'
+    implementation 'com.google.firebase:firebase-appcheck-debug'
+    implementation 'com.google.guava:guava:33.3.1-android'
 }
