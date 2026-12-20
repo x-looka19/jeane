@@ -8,7 +8,7 @@ import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
-import android.net.Uri;
+import com.Looka.jeane.core.SkillRegistry;
 import android.os.Bundle;
 import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
@@ -41,6 +41,7 @@ public class MainActivity extends Activity {
     private TextToSpeech tts;
     private boolean ttsReady = false;
     private boolean testArabic = true;
+    private final SkillRegistry skillRegistry = new SkillRegistry();
 
     private int dp(int v) {
         return (int)(v * getResources().getDisplayMetrics().density + 0.5f);
@@ -238,75 +239,10 @@ addMessage("JEANNE",
         }
     }
 
-    private String norm(String t) {
-        t = t.toLowerCase(Locale.ROOT);
-        t = t.replaceAll("[\\u064B-\\u0652\\u0640]", "");
-        t = t.replaceAll("[\\u0622\\u0623\\u0625]", "\u0627");
-        t = t.replace('\u0649', '\u064A');
-        t = t.replace('\u0629', '\u0647');
-        t = t.replaceAll("[^\\p{L}\\p{N}\\s]", " ");
-        t = t.replaceAll("\\s+", " ").trim();
-        return " " + t + " ";
-    }
-
-    private boolean has(String s, String... words) {
-        for (String w : words) {
-            if (s.contains(" " + norm(w).trim() + " "))
-                return true;
-        }
-        return false;
-    }
-
-    private boolean launch(Intent i) {
-        try {
-            startActivity(i);
-            return true;
-        } catch (Exception e) {
-            return false;
-        }
-    }
-
     private void command(String raw) {
         addMessage("YOU", raw);
 
-        String s = norm(raw);
-        String reply;
-
-        if (has(s, "اعدادات", "الاعدادات", "settings")) {
-            reply = launch(new Intent(
-							   android.provider.Settings.ACTION_SETTINGS))
-                ? "حاضر، أفتح الإعدادات."
-                : "تعذر فتح الإعدادات.";
-
-        } else if (has(s, "يوتيوب", "اليوتيوب", "youtube")) {
-            Intent yt = getPackageManager()
-                .getLaunchIntentForPackage(
-				"com.google.android.youtube");
-
-            if (yt != null && launch(yt))
-                reply = "حاضر، أفتح يوتيوب.";
-            else if (launch(new Intent(Intent.ACTION_VIEW,
-									   Uri.parse("https://www.youtube.com"))))
-                reply = "سأفتح يوتيوب في المتصفح.";
-            else
-                reply = "تعذر فتح يوتيوب.";
-
-        } else if (has(s, "كاميرا", "الكاميرا", "camera")) {
-            reply = launch(new Intent(
-							   "android.media.action.IMAGE_CAPTURE"))
-                ? "حاضر، أفتح الكاميرا."
-                : "تعذر فتح الكاميرا.";
-
-        } else if (has(s, "اسمك", "من انت", "who are you", "your name")) {
-            reply = "أنا JEANNE، مساعدتك الصوتية.";
-
-        } else if (has(s, "مرحبا", "السلام عليكم", "سلام",
-					   "اهلا", "هاي", "hello", "hi", "hey")) {
-            reply = "مرحباً Looka! كيف أستطيع مساعدتك؟";
-
-        } else {
-            reply = "سمعتك يا Looka. هذه النسخة تدعم أوامر محدودة حالياً.";
-        }
+        String reply = skillRegistry.dispatch(this, raw);
 
         addMessage("JEANNE", reply);
         setStatus("آخر أمر: " + raw);
