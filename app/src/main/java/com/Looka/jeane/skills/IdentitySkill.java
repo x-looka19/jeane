@@ -18,11 +18,11 @@ public class IdentitySkill implements Skill {
     @Override
     public String execute(Context context, String rawCommand, String normalizedCommand, AppLanguage language) {
         if (language == AppLanguage.ENGLISH) {
-            return "I am JEANNE, your voice assistant.";
+            return "I'm JEANNE, your personal assistant — calm, helpful, and always here for tasks, study, or a quick chat.";
         }
         if (language == AppLanguage.JAPANESE) {
-            return "私はJEANNE、あなたの音声アシスタントです。";
+            return "私はJEANNE。日々のタスクから勉強、ちょっとした会話までそばで支えるパーソナルアシスタントだよ。";
         }
-        return "أنا JEANNE، مساعدتك الصوتية.";
+        return "أنا JEANNE، مساعدتك الشخصية — هادئة، ذكية، وموجودة دائماً لمساعدتك في المهام أو الدراسة أو الحديث.";
     }
 }

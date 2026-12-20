@@ -15,6 +15,14 @@ public class YouTubeSkill implements Skill {
 
     @Override
     public boolean canHandle(String normalizedCommand) {
+        if (CommandText.containsAnyPhrase(normalizedCommand,
+                "يوتيوب ميوزك", "youtube music", "yt music")) {
+            return false;
+        }
+        String trimmed = normalizedCommand.trim();
+        if (trimmed.split("\\s+").length > 4) {
+            return false;
+        }
         return CommandText.containsAny(
                 normalizedCommand, "يوتيوب", "اليوتيوب", "youtube")
             || CommandText.containsAnyPhrase(

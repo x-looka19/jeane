@@ -12,10 +12,26 @@ public class SettingsSkill implements Skill {
 
     @Override
     public boolean canHandle(String normalizedCommand) {
-        return CommandText.containsAny(
-                normalizedCommand, "اعدادات", "الاعدادات", "settings")
-            || CommandText.containsAnyPhrase(
-                normalizedCommand, "設定", "せってい");
+        if (normalizedCommand == null) return false;
+        String trimmed = normalizedCommand.trim();
+        if (trimmed.isEmpty()) return false;
+
+        if (trimmed.equals("اعدادات") || trimmed.equals("الاعدادات")
+                || trimmed.equals("settings") || trimmed.equals("setting")
+                || trimmed.equals("設定") || trimmed.equals("せってい")) {
+            return true;
+        }
+
+        if (CommandText.containsAnyPhrase(normalizedCommand,
+                "افتح الاعدادات", "افتح اعدادات", "اذهب للاعدادات", "اذهب الي الاعدادات",
+                "اذهب الى الاعدادات", "ادخل الاعدادات", "عرض الاعدادات",
+                "open settings", "open the settings", "go to settings",
+                "show settings", "device settings", "system settings",
+                "設定を開いて", "設定を開く", "せっていをひらいて")) {
+            return trimmed.split("\\s+").length <= 5;
+        }
+
+        return false;
     }
 
     @Override

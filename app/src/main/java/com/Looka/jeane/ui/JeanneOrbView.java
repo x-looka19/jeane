@@ -26,6 +26,7 @@ public class JeanneOrbView extends View {
     private static final int CONTOUR_POINTS = 120;
     private static final int WAVE_POINTS = 64;
     private static final int MOTE_COUNT = 7;
+    private static final int NODE_COUNT = 9;
     private static final int RING_SEGMENTS = 72;
     private static final float TWO_PI = (float) (Math.PI * 2.0);
     private static final float PERSPECTIVE_FOCAL = 4.2f;
@@ -51,6 +52,8 @@ public class JeanneOrbView extends View {
     private float prevFloatY = 0f;
     private float floatVelY = 0f;
     private ValueAnimator animator;
+    private boolean viewVisible = true;
+    private boolean windowVisible = true;
 
     // Geometry cached in onSizeChanged
     private float cx = 0f;
@@ -65,6 +68,10 @@ public class JeanneOrbView extends View {
     private final float[] moteZ = new float[MOTE_COUNT];
     private final float[] moteR = new float[MOTE_COUNT];
     private final int[] moteAlpha = new int[MOTE_COUNT];
+    private final float[] nodeX = new float[NODE_COUNT];
+    private final float[] nodeY = new float[NODE_COUNT];
+    private final float[] nodeZ = new float[NODE_COUNT];
+    private final float[] nodeR = new float[NODE_COUNT];
 
     private final Path orbPath = new Path();
     private final Path wavePath = new Path();
@@ -88,6 +95,8 @@ public class JeanneOrbView extends View {
     private final Paint specPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint bouncePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint dotSpecPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint nodeLinePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint cometPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
     public JeanneOrbView(Context context) {
         super(context);
@@ -128,6 +137,10 @@ public class JeanneOrbView extends View {
 
         dotSpecPaint.setStyle(Paint.Style.FILL);
         dotSpecPaint.setColor(Color.argb(235, 240, 250, 255));
+
+        nodeLinePaint.setStyle(Paint.Style.STROKE);
+        nodeLinePaint.setStrokeCap(Paint.Cap.ROUND);
+        cometPaint.setStyle(Paint.Style.FILL);
     }
 
     public OrbState getState() {
@@ -273,13 +286,37 @@ public class JeanneOrbView extends View {
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
-        startLoop();
+        viewVisible = (getVisibility() == VISIBLE);
+        windowVisible = (getWindowVisibility() == VISIBLE);
+        updateAnimationVisibility();
     }
 
     @Override
     protected void onDetachedFromWindow() {
         stopLoop();
         super.onDetachedFromWindow();
+    }
+
+    @Override
+    protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        windowVisible = (visibility == VISIBLE);
+        updateAnimationVisibility();
+    }
+
+    @Override
+    protected void onVisibilityChanged(View changedView, int visibility) {
+        super.onVisibilityChanged(changedView, visibility);
+        viewVisible = (visibility == VISIBLE) && (getVisibility() == VISIBLE);
+        updateAnimationVisibility();
+    }
+
+    private void updateAnimationVisibility() {
+        if (isAttachedToWindow() && windowVisible && viewVisible) {
+            startLoop();
+        } else {
+            stopLoop();
+        }
     }
 
     private void startLoop() {
@@ -299,8 +336,8 @@ public class JeanneOrbView extends View {
                 if (dt <= 0f) return;
                 timeSec += dt;
 
-                // Fluid damped state morphing
-                float blendSpeed = Math.min(1f, dt * 5.2f);
+                // Fluid damped state morphing (snappier transitions between modes)
+                float blendSpeed = Math.min(1f, dt * 6.5f);
                 wListening += ((state == OrbState.LISTENING ? 1f : 0f) - wListening) * blendSpeed;
                 wThinking += ((state == OrbState.THINKING ? 1f : 0f) - wThinking) * blendSpeed;
                 wSpeaking += ((state == OrbState.SPEAKING ? 1f : 0f) - wSpeaking) * blendSpeed;
@@ -355,13 +392,15 @@ public class JeanneOrbView extends View {
         // Tactile tap wobble
         float tapWobble = tapEnergy * (float) Math.sin(timeSec * 25.0f) * 0.085f;
 
-        // Dynamic scale
-        float breathe = 1f + (float) Math.sin(timeSec * 2.0f) * 0.030f;
-        float audioScale = smoothAudio * 0.095f * wListening;
+        // Dynamic scale with distinct breathing energy per state
+        float breathe = 1f + (float) Math.sin(timeSec * (2.0f + wThinking * 1.4f)) * (0.030f + wThinking * 0.012f);
+        float audioScale = smoothAudio * 0.11f * wListening;
         float speakPulse = wSpeaking * (float) (
-            Math.sin(timeSec * 11.5) * 0.034 + Math.sin(timeSec * 18.2) * 0.018
+            Math.sin(timeSec * 11.5) * 0.036 + Math.sin(timeSec * 18.2) * 0.018
         );
-        float thinkPulse = wThinking * (float) Math.sin(timeSec * 7.2) * 0.026f;
+        float thinkPulse = wThinking * (float) (
+            Math.sin(timeSec * 6.8) * 0.028 + Math.cos(timeSec * 12.6) * 0.012
+        );
         float r = baseRadius * (breathe + audioScale + speakPulse + thinkPulse);
 
         // 1. Grounded 3D floating elliptical shadow below the droplet
@@ -545,24 +584,37 @@ public class JeanneOrbView extends View {
             }
         }
 
-        // THINKING: counter-rotating 3D gyroscopic interference rings
+        // THINKING: 3-axis counter-rotating 3D gyroscopic interference rings + traveling sparks
         if (wThinking > 0.02f) {
-            float rot1 = timeSec * 2.8f;
-            float rot2 = -timeSec * 3.6f;
-            float tilt1 = 0.42f + (float) Math.sin(timeSec * 2.2f) * 0.14f;
+            float rot1 = timeSec * 2.9f;
+            float rot2 = -timeSec * 3.8f;
+            float rot3 = timeSec * 4.5f;
+            float tilt1 = 0.42f + (float) Math.sin(timeSec * 2.2f) * 0.15f;
             float tilt2 = -0.38f + (float) Math.cos(timeSec * 2.6f) * 0.14f;
+            float tilt3 = 0.78f + (float) Math.sin(timeSec * 1.7f) * 0.12f;
+
             drawTilted3DPartialArcs(
-                canvas, r, r * 1.28f, tilt1, rot1, 4, 0.72f,
+                canvas, r, r * 1.26f, tilt1, rot1, 4, 0.70f,
                 Math.max(2f, r * 0.026f),
-                Color.argb((int) (wThinking * 175f), 132, 198, 255),
+                Color.argb((int) (wThinking * 185f), 132, 198, 255),
                 backPass
             );
             drawTilted3DPartialArcs(
-                canvas, r, r * 1.46f, tilt2, rot2, 3, 0.55f,
-                Math.max(1.6f, r * 0.018f),
-                Color.argb((int) (wThinking * 145f), 102, 224, 255),
+                canvas, r, r * 1.44f, tilt2, rot2, 3, 0.56f,
+                Math.max(1.8f, r * 0.020f),
+                Color.argb((int) (wThinking * 155f), 102, 224, 255),
                 backPass
             );
+            drawTilted3DPartialArcs(
+                canvas, r, r * 1.15f, tilt3, rot3, 2, 0.42f,
+                Math.max(1.6f, r * 0.017f),
+                Color.argb((int) (wThinking * 165f), 184, 234, 255),
+                backPass
+            );
+
+            drawRingCometSpark(canvas, r, r * 1.26f, tilt1, rot1, wThinking, backPass);
+            drawRingCometSpark(canvas, r, r * 1.44f, tilt2, rot2 + 1.8f, wThinking, backPass);
+            drawRingCometSpark(canvas, r, r * 1.15f, tilt3, rot3 + 3.2f, wThinking, backPass);
         }
 
         // SPEAKING: resonant 3D echo vibration rings
@@ -683,6 +735,29 @@ public class JeanneOrbView extends View {
         }
     }
 
+    private void drawRingCometSpark(
+        Canvas canvas, float orbR, float ringR, float tiltSin, float angle, float weight, boolean backPass
+    ) {
+        float zRaw = (float) Math.sin(angle);
+        boolean isBack = zRaw > 0f;
+        if (isBack != backPass) return;
+
+        float x3 = (float) Math.cos(angle) * ringR;
+        float z3 = zRaw * ringR;
+        float y3 = z3 * tiltSin;
+        float persp = PERSPECTIVE_FOCAL / (PERSPECTIVE_FOCAL + (z3 / Math.max(1f, orbR)));
+        float px = x3 * persp;
+        float py = y3 * persp;
+
+        int haloAlpha = (int) (weight * (backPass ? 75f : 120f));
+        cometPaint.setColor(Color.argb(haloAlpha, 118, 226, 255));
+        canvas.drawCircle(px, py, orbR * 0.095f * persp, cometPaint);
+
+        int coreAlpha = (int) (weight * (backPass ? 165f : 240f));
+        cometPaint.setColor(Color.argb(coreAlpha, 232, 248, 255));
+        canvas.drawCircle(px, py, orbR * 0.036f * persp, cometPaint);
+    }
+
     private void buildDropletPath(float r) {
         float idleWeight = Math.max(0.25f, 1f - 0.5f * (wListening + wThinking + wSpeaking));
         for (int i = 0; i < CONTOUR_POINTS; i++) {
@@ -766,13 +841,49 @@ public class JeanneOrbView extends View {
     }
 
     private void drawListeningInnerWaves(Canvas canvas, float r, float weight) {
-        float ampBase = r * (0.11f + smoothAudio * 0.17f);
+        // 1. Expanding concentric acoustic water ripples inside the droplet
+        for (int i = 0; i < 3; i++) {
+            float p = (timeSec * (0.95f + smoothAudio * 0.75f) + i / 3f) % 1f;
+            float rippleR = r * (0.18f + p * (0.86f + smoothAudio * 0.14f));
+            float fade = (1f - p) * (1f - p);
+            int alpha = (int) (weight * fade * (120f + smoothAudio * 115f));
+            if (alpha <= 4) continue;
+            vibLinePaint.setStrokeWidth(Math.max(1.5f, r * (0.022f * (1f - p * 0.45f))));
+            vibLinePaint.setColor(Color.argb(alpha, 152, 232, 255));
+            canvas.drawCircle(0f, 0f, rippleR, vibLinePaint);
+        }
+
+        // 2. Layered breathing liquid waves driven by live RMS volume
+        float ampBase = r * (0.11f + smoothAudio * 0.18f);
         drawFilledLiquidWave(canvas, r, r * 0.08f, ampBase, 2.4f, timeSec * 5.2f,
             Color.argb((int) (weight * 115f), 42, 168, 255));
-        drawFilledLiquidWave(canvas, r, r * 0.24f, ampBase * 0.88f, 3.1f, -timeSec * 4.3f + 1.1f,
-            Color.argb((int) (weight * 145f), 112, 222, 255));
+        drawFilledLiquidWave(canvas, r, r * 0.24f, ampBase * 0.90f, 3.2f, -timeSec * 4.4f + 1.1f,
+            Color.argb((int) (weight * 148f), 112, 222, 255));
         drawStrokedWaveCrest(canvas, r, r * 0.08f, ampBase, 2.4f, timeSec * 5.2f,
-            Color.argb((int) (weight * 210f), 204, 242, 255), Math.max(2f, r * 0.022f));
+            Color.argb((int) (weight * 215f), 204, 242, 255), Math.max(2f, r * 0.022f));
+
+        // 3. Responsive equatorial acoustic waveform arc across the droplet center
+        wavePath.reset();
+        float spanW = r * 1.66f;
+        float left = -spanW * 0.5f;
+        float eqAmp = r * (0.055f + smoothAudio * 0.24f);
+        for (int i = 0; i <= WAVE_POINTS; i++) {
+            float t = i / (float) WAVE_POINTS;
+            float x = left + t * spanW;
+            float env = (float) Math.sin(t * Math.PI);
+            env = env * env;
+            float curveY = env * r * 0.06f; // subtle 3D spherical curvature
+            float wave = (float) (
+                Math.sin(t * TWO_PI * 3.8f - timeSec * 10.5f) * 0.72 +
+                Math.cos(t * TWO_PI * 7.2f + timeSec * 14.0f) * 0.28
+            ) * eqAmp * env;
+            float y = curveY + wave;
+            if (i == 0) wavePath.moveTo(x, y);
+            else wavePath.lineTo(x, y);
+        }
+        vibLinePaint.setStrokeWidth(Math.max(2f, r * 0.026f));
+        vibLinePaint.setColor(Color.argb((int) (weight * (150f + smoothAudio * 95f)), 222, 248, 255));
+        canvas.drawPath(wavePath, vibLinePaint);
     }
 
     private void drawFilledLiquidWave(
@@ -817,35 +928,87 @@ public class JeanneOrbView extends View {
     }
 
     private void drawThinkingDistortion(Canvas canvas, float r, float weight) {
+        // 1. Sweeping translucent vertical refraction band through the core
+        float sweepX = (float) Math.sin(timeSec * 2.4f) * r * 0.85f;
+        innerWavePaint.setColor(Color.argb((int) (weight * 58f), 120, 214, 255));
+        specRect.set(sweepX - r * 0.22f, -r * 1.1f, sweepX + r * 0.22f, r * 1.1f);
+        canvas.drawRect(specRect, innerWavePaint);
+
+        // 2. Internal 3D neural constellation nodes & trembling synapse connections
+        for (int i = 0; i < NODE_COUNT; i++) {
+            float seed = i * 2.09f;
+            float lon = timeSec * (1.35f + (i % 3) * 0.35f) + seed;
+            float lat = (float) Math.sin(timeSec * (0.9f + (i % 2) * 0.45f) + seed * 1.3f) * 1.05f;
+            float orbit = r * (0.34f + (i % 3) * 0.16f);
+            float x3 = (float) (Math.cos(lat) * Math.cos(lon)) * orbit;
+            float y3 = (float) Math.sin(lat) * orbit * 0.85f;
+            float z3 = (float) (Math.cos(lat) * Math.sin(lon)) * orbit;
+            float persp = PERSPECTIVE_FOCAL / (PERSPECTIVE_FOCAL + (z3 / Math.max(1f, r)));
+            nodeX[i] = x3 * persp;
+            nodeY[i] = y3 * persp;
+            nodeZ[i] = z3;
+            nodeR[i] = r * (0.024f + 0.016f * (float) Math.abs(Math.sin(timeSec * 5f + seed))) * persp;
+        }
+
+        float maxLinkDist = r * 0.78f;
+        float maxLinkDistSq = maxLinkDist * maxLinkDist;
+        nodeLinePaint.setStrokeWidth(Math.max(1.2f, r * 0.012f));
+        for (int i = 0; i < NODE_COUNT; i++) {
+            for (int j = i + 1; j < NODE_COUNT; j++) {
+                float dx = nodeX[i] - nodeX[j];
+                float dy = nodeY[i] - nodeY[j];
+                float dSq = dx * dx + dy * dy;
+                if (dSq < maxLinkDistSq) {
+                    float strength = 1f - (float) Math.sqrt(dSq) / maxLinkDist;
+                    int alpha = (int) (weight * strength * 145f);
+                    if (alpha > 6) {
+                        nodeLinePaint.setColor(Color.argb(alpha, 146, 224, 255));
+                        canvas.drawLine(nodeX[i], nodeY[i], nodeX[j], nodeY[j], nodeLinePaint);
+                    }
+                }
+            }
+        }
+
+        for (int i = 0; i < NODE_COUNT; i++) {
+            int glowA = (int) (weight * 90f);
+            cometPaint.setColor(Color.argb(glowA, 96, 206, 255));
+            canvas.drawCircle(nodeX[i], nodeY[i], nodeR[i] * 2.4f, cometPaint);
+            int coreA = (int) (weight * 225f);
+            cometPaint.setColor(Color.argb(coreA, 224, 246, 255));
+            canvas.drawCircle(nodeX[i], nodeY[i], nodeR[i], cometPaint);
+        }
+
+        // 3. Subtle interference distortion scanlines
         for (int line = 0; line < 4; line++) {
             wavePath.reset();
             float left = -r * 1.24f;
             float width = r * 2.48f;
-            float yOff = (line - 1.5f) * r * 0.22f;
+            float yOff = (line - 1.5f) * r * 0.23f;
             for (int i = 0; i <= WAVE_POINTS; i++) {
                 float t = i / (float) WAVE_POINTS;
                 float x = left + t * width;
                 float jitter = (float) (
-                    Math.sin(t * 26f + timeSec * (16f + line * 3.2f)) * 0.095 +
-                    Math.cos(t * 43f - timeSec * (21f + line * 2.4f)) * 0.055
+                    Math.sin(t * 28f + timeSec * (17f + line * 3.4f)) * 0.088 +
+                    Math.cos(t * 45f - timeSec * (22f + line * 2.6f)) * 0.052
                 ) * r;
                 float y = yOff + jitter;
                 if (i == 0) wavePath.moveTo(x, y);
                 else wavePath.lineTo(x, y);
             }
-            vibLinePaint.setStrokeWidth(Math.max(1.8f, r * (line == 1 || line == 2 ? 0.024f : 0.014f)));
-            int alpha = (int) (weight * (line == 1 ? 210f : 132f));
+            vibLinePaint.setStrokeWidth(Math.max(1.6f, r * (line == 1 || line == 2 ? 0.022f : 0.013f)));
+            int alpha = (int) (weight * (line == 1 ? 185f : 112f));
             vibLinePaint.setColor(Color.argb(alpha, 152, 218, 255));
             canvas.drawPath(wavePath, vibLinePaint);
         }
 
-        for (int k = 0; k < 16; k++) {
+        // 4. Shimmering micro-turbulence grains
+        for (int k = 0; k < 14; k++) {
             float seed = k * 1.73f;
-            float frameStep = (float) Math.floor(timeSec * 15f + k * 0.35f);
-            float fx = (float) Math.sin(frameStep * 12.9898f + seed * 78.233f) * r * 0.70f;
+            float frameStep = (float) Math.floor(timeSec * 16f + k * 0.35f);
+            float fx = (float) Math.sin(frameStep * 12.9898f + seed * 78.233f) * r * 0.72f;
             float fy = (float) Math.cos(frameStep * 39.3468f + seed * 11.135f) * r * 0.64f;
-            float dotR = r * (0.018f + 0.022f * (float) Math.abs(Math.sin(timeSec * 10f + seed)));
-            int alpha = (int) (weight * (85f + 100f * (float) Math.abs(Math.cos(frameStep + seed))));
+            float dotR = r * (0.016f + 0.020f * (float) Math.abs(Math.sin(timeSec * 10f + seed)));
+            int alpha = (int) (weight * (75f + 95f * (float) Math.abs(Math.cos(frameStep + seed))));
             grainPaint.setColor(Color.argb(alpha, 192, 234, 255));
             canvas.drawCircle(fx, fy, dotR, grainPaint);
         }

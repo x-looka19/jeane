@@ -1,6 +1,7 @@
 package com.Looka.jeane.ai;
 
 import com.Looka.jeane.core.AppLanguage;
+import com.Looka.jeane.core.AssistantMode;
 
 /**
  * Single abstraction for cloud AI chat. Keeps Firebase/AI SDKs completely
@@ -14,6 +15,12 @@ public interface AiGateway {
     }
 
     void ask(String userMessage, AppLanguage language, AiCallback callback);
+
+    void setMemoryContext(String contextSummary);
+
+    void setMode(AssistantMode mode);
+
+    AssistantMode getMode();
 
     void cancelActive();
 

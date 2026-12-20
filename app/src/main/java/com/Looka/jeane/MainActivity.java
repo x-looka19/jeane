@@ -2,8 +2,11 @@ package com.Looka.jeane;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.KeyguardManager;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -15,32 +18,64 @@ import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.text.BidiFormatter;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.NoCopySpan;
+import android.text.Selection;
+import android.text.SpanWatcher;
+import android.text.Spanned;
+import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowInsets;
+import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import com.Looka.jeane.ai.AiGateway;
 import com.Looka.jeane.ai.AppCheckHelper;
 import com.Looka.jeane.ai.FirebaseAiGateway;
+import com.Looka.jeane.comm.CommunicationHelper;
 import com.Looka.jeane.core.AppLanguage;
+import com.Looka.jeane.core.AssistantMode;
 import com.Looka.jeane.core.CommandText;
 import com.Looka.jeane.core.LanguageManager;
 import com.Looka.jeane.core.SkillRegistry;
 import com.Looka.jeane.core.SkillResponse;
+import com.Looka.jeane.core.TtsTextSanitizer;
+import com.Looka.jeane.memory.LocalMemoryStore;
+import com.Looka.jeane.memory.MemoryCommandHandler;
+import com.Looka.jeane.skills.AppManageSkill;
+import com.Looka.jeane.skills.AppMatcher;
+import com.Looka.jeane.ui.ContactPickerDialog;
+import com.Looka.jeane.ui.InstalledAppsDialog;
 import com.Looka.jeane.ui.JeanneOrbView;
+import com.Looka.jeane.ui.MemoryManagerDialog;
+import com.Looka.jeane.ui.ModePickerDialog;
+import com.Looka.jeane.wake.WakeWordCoordinator;
+import com.Looka.jeane.wake.WakeWordPrefs;
+import com.Looka.jeane.wake.WakeWordService;
+import com.Looka.jeane.weather.WeatherService;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
 
 public class MainActivity extends Activity {
 
     private static final int AUDIO_PERMISSION = 701;
+    private static final int LOCATION_PERMISSION = 702;
+    private static final int CONTACTS_PERMISSION = 703;
+    private static final int WAKE_AUDIO_PERMISSION = 704;
+    private static final int NOTIFICATION_PERMISSION = 705;
 
     // Deep-ocean contemporary glass palette
     private static final int BG_TOP = Color.rgb(10, 22, 46);
@@ -71,8 +106,29 @@ public class MainActivity extends Activity {
     private ScrollView scroll;
     private EditText commandInput;
     private Button listen;
+    private Button appsButton;
+    private Button sendButton;
+    private ImageButton memoryButton;
+    private Button modeButton;
+    private Button wakeButton;
     private Button langButton;
     private Button testButton;
+    private boolean wakeReceiverRegistered = false;
+    private boolean awaitingSystemOverlay = false;
+    private final ExecutorService contactsExecutor = Executors.newSingleThreadExecutor(new ThreadFactory() {
+        @Override
+        public Thread newThread(Runnable r) {
+            Thread t = new Thread(r, "jeanne-contacts");
+            t.setDaemon(true);
+            return t;
+        }
+    });
+    private final BroadcastReceiver wakeStateReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            updateWakeButton(getActiveUiLanguage());
+        }
+    };
 
     private SpeechRecognizer recognizer;
     private TextToSpeech tts;
@@ -83,6 +139,7 @@ public class MainActivity extends Activity {
     private String lastPartialText = null;
     private Runnable pendingRetryRunnable = null;
     private Runnable pendingDispatchRunnable = null;
+    private Runnable pendingWakeIntentRunnable = null;
     private int testVoiceIndex = 0;
     private int utteranceCounter = 0;
     private String activeUtteranceId = null;
@@ -90,6 +147,13 @@ public class MainActivity extends Activity {
     private final SkillRegistry skillRegistry = new SkillRegistry();
     private final LanguageManager languageManager = new LanguageManager();
     private final AiGateway aiGateway = new FirebaseAiGateway();
+    private final WeatherService weatherService = new WeatherService();
+    private LocalMemoryStore memoryStore;
+
+    private String pendingWeatherRaw = null;
+    private AppLanguage pendingWeatherLang = null;
+    private CommunicationHelper.CommRequest pendingCommRequest = null;
+    private AppLanguage pendingCommLang = null;
 
     private int dp(int v) {
         return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
@@ -133,6 +197,8 @@ public class MainActivity extends Activity {
     public void onCreate(Bundle saved) {
         super.onCreate(saved);
         AppCheckHelper.configureAppCheck(this, getIntent());
+        memoryStore = new LocalMemoryStore(this);
+        aiGateway.setMemoryContext(memoryStore.buildAiContextSummary());
 
         getWindow().setStatusBarColor(BG_TOP);
         getWindow().setNavigationBarColor(BG_BOTTOM);
@@ -140,6 +206,14 @@ public class MainActivity extends Activity {
         makeUI();
         setupSpeech();
         setupTTS();
+        handleWakeIntent(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleWakeIntent(intent);
     }
 
     private void makeUI() {
@@ -205,7 +279,7 @@ public class MainActivity extends Activity {
         badgeRow.addView(stateDot, dotParams);
 
         stateBadge = new TextView(this);
-        stateBadge.setText("جاهزة");
+        stateBadge.setText(getOrbBadgeLabel(JeanneOrbView.OrbState.IDLE, getActiveUiLanguage()));
         stateBadge.setTextSize(12);
         stateBadge.setTextColor(MUTED);
         badgeRow.addView(stateBadge);
@@ -213,15 +287,53 @@ public class MainActivity extends Activity {
         brandCol.addView(badgeRow);
         header.addView(brandCol, new LinearLayout.LayoutParams(0, -2, 1f));
 
+        memoryButton = new ImageButton(this);
+        memoryButton.setImageResource(R.drawable.ic_memory);
+        memoryButton.setScaleType(ImageButton.ScaleType.CENTER);
+        memoryButton.setContentDescription(getMemoryButtonContentDesc(getActiveUiLanguage()));
+        memoryButton.setBackground(roundedBox(PILL_BG, PILL_BORDER, 1, 24));
+        memoryButton.setMinimumWidth(dp(48));
+        memoryButton.setMinimumHeight(dp(48));
+        memoryButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openMemoryManagerDialog(getActiveUiLanguage());
+            }
+        });
+        LinearLayout.LayoutParams memParams = new LinearLayout.LayoutParams(dp(48), dp(48));
+        memParams.rightMargin = dp(6);
+        header.addView(memoryButton, memParams);
+
+        appsButton = new Button(this);
+        appsButton.setText(getAppsButtonLabel(getActiveUiLanguage()));
+        appsButton.setContentDescription(getAppsButtonContentDesc(getActiveUiLanguage()));
+        appsButton.setAllCaps(false);
+        appsButton.setTextSize(12);
+        appsButton.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        appsButton.setTextColor(CYAN_GLOW);
+        appsButton.setBackground(roundedBox(PILL_BG, PILL_BORDER, 1, 24));
+        appsButton.setPadding(dp(10), 0, dp(10), 0);
+        appsButton.setMinWidth(dp(48));
+        appsButton.setMinHeight(dp(48));
+        appsButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openInstalledAppsDialog("");
+            }
+        });
+        LinearLayout.LayoutParams appsParams = new LinearLayout.LayoutParams(-2, dp(48));
+        appsParams.rightMargin = dp(6);
+        header.addView(appsButton, appsParams);
+
         langButton = new Button(this);
         langButton.setText(getCompactLangLabel());
-        langButton.setContentDescription("تبديل وضع اللغة");
+        langButton.setContentDescription(getLangButtonContentDesc(getActiveUiLanguage()));
         langButton.setAllCaps(false);
         langButton.setTextSize(12);
         langButton.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         langButton.setTextColor(ACCENT_SOFT);
         langButton.setBackground(roundedBox(PILL_BG, PILL_BORDER, 1, 24));
-        langButton.setPadding(dp(14), 0, dp(14), 0);
+        langButton.setPadding(dp(10), 0, dp(10), 0);
         langButton.setMinWidth(dp(48));
         langButton.setMinHeight(dp(48));
         langButton.setOnClickListener(new View.OnClickListener() {
@@ -229,11 +341,10 @@ public class MainActivity extends Activity {
             public void onClick(View v) {
                 languageManager.cycleMode();
                 langButton.setText(getCompactLangLabel());
-                if (languageManager.isAutoMode()) {
-                    setStatus("وضع اللغة: تعرّف تلقائي (عربي / EN / 日本語)");
-                } else {
-                    setStatus("وضع اللغة: " + languageManager.getManualLanguage().getDisplayName());
-                }
+                AppLanguage uiLang = getActiveUiLanguage();
+                refreshLocalizedUi(uiLang);
+                WakeWordCoordinator.updateLanguage(MainActivity.this, uiLang);
+                setStatus(getLanguageModeStatus(uiLang));
             }
         });
         LinearLayout.LayoutParams langParams = new LinearLayout.LayoutParams(-2, dp(48));
@@ -243,7 +354,7 @@ public class MainActivity extends Activity {
 
         // 2. Hero Floating Water-Droplet Orb
         orb = new JeanneOrbView(this);
-        orb.setContentDescription("تحدث مع JEANNE");
+        orb.setContentDescription(getTalkButtonLabel(getActiveUiLanguage()));
         orb.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -251,7 +362,7 @@ public class MainActivity extends Activity {
                 toggleListening();
             }
         });
-        LinearLayout.LayoutParams orbParams = new LinearLayout.LayoutParams(-1, dp(228));
+        LinearLayout.LayoutParams orbParams = new LinearLayout.LayoutParams(-1, dp(208));
         orbParams.topMargin = dp(2);
         root.addView(orb, orbParams);
 
@@ -261,8 +372,62 @@ public class MainActivity extends Activity {
         status.setTextSize(13);
         status.setTextColor(ACCENT_SOFT);
         status.setGravity(Gravity.CENTER);
-        status.setPadding(dp(10), 0, dp(10), dp(10));
+        status.setPadding(dp(10), 0, dp(10), dp(6));
         root.addView(status, new LinearLayout.LayoutParams(-1, -2));
+
+        // Compact Active Mode Selector Pill
+        LinearLayout modeRow = new LinearLayout(this);
+        modeRow.setOrientation(LinearLayout.HORIZONTAL);
+        modeRow.setGravity(Gravity.CENTER);
+
+        modeButton = new Button(this);
+        modeButton.setAllCaps(false);
+        modeButton.setTextSize(12);
+        modeButton.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        modeButton.setPadding(dp(16), 0, dp(16), 0);
+        modeButton.setMinWidth(dp(96));
+        modeButton.setMinHeight(dp(48));
+        modeButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                final AppLanguage uiLang = getActiveUiLanguage();
+                ModePickerDialog.show(
+                    MainActivity.this,
+                    aiGateway.getMode(),
+                    uiLang,
+                    new ModePickerDialog.OnModeSelectedListener() {
+                        @Override
+                        public void onModeSelected(AssistantMode mode) {
+                            switchAssistantMode(mode, uiLang, true);
+                        }
+                    }
+                );
+            }
+        });
+        LinearLayout.LayoutParams modeBtnParams = new LinearLayout.LayoutParams(-2, dp(48));
+        modeBtnParams.rightMargin = dp(8);
+        modeRow.addView(modeButton, modeBtnParams);
+        updateModeButton(getActiveUiLanguage());
+
+        wakeButton = new Button(this);
+        wakeButton.setAllCaps(false);
+        wakeButton.setTextSize(12);
+        wakeButton.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        wakeButton.setPadding(dp(14), 0, dp(14), 0);
+        wakeButton.setMinWidth(dp(88));
+        wakeButton.setMinHeight(dp(48));
+        wakeButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                toggleWakeWordMode();
+            }
+        });
+        modeRow.addView(wakeButton, new LinearLayout.LayoutParams(-2, dp(48)));
+        updateWakeButton(getActiveUiLanguage());
+
+        LinearLayout.LayoutParams modeRowParams = new LinearLayout.LayoutParams(-1, -2);
+        modeRowParams.bottomMargin = dp(8);
+        root.addView(modeRow, modeRowParams);
 
         // 3. Contemporary Glass Conversation Container
         scroll = new ScrollView(this);
@@ -279,11 +444,8 @@ public class MainActivity extends Activity {
         logParams.bottomMargin = dp(10);
         root.addView(scroll, logParams);
 
-        addMessage(
-            "JEANNE",
-            "مرحباً Looka! تحدّث أو اكتب أي سؤال أو أمر — مثل: افتح كروم، التطبيقات، أو اسألني أي شيء بالعربية أو الإنجليزية أو اليابانية.",
-            AppLanguage.ARABIC
-        );
+        AppLanguage startLang = getActiveUiLanguage();
+        addMessage("JEANNE", getWelcomeMessage(startLang), startLang);
 
         // 4. Typed Command Input Row (fallback when mic/emulator audio is unavailable)
         LinearLayout inputRow = new LinearLayout(this);
@@ -291,12 +453,17 @@ public class MainActivity extends Activity {
         inputRow.setGravity(Gravity.CENTER_VERTICAL);
 
         commandInput = new EditText(this);
-        commandInput.setHint("اكتب أمراً هنا… (عربي / EN / 日本語)");
+        commandInput.setHint(getInputHint(startLang));
         commandInput.setHintTextColor(Color.rgb(112, 136, 178));
         commandInput.setTextColor(WHITE);
         commandInput.setTextSize(14);
         commandInput.setSingleLine(true);
-        commandInput.setImeOptions(EditorInfo.IME_ACTION_SEND);
+        commandInput.setInputType(
+            InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        );
+        commandInput.setMaxLines(1);
+        commandInput.setHorizontallyScrolling(true);
+        commandInput.setImeOptions(EditorInfo.IME_ACTION_SEND | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
         commandInput.setBackground(roundedBox(Color.rgb(12, 23, 43), Color.rgb(31, 56, 99), 1, 24));
         commandInput.setPadding(dp(16), 0, dp(16), 0);
         commandInput.setMinimumHeight(dp(48));
@@ -316,9 +483,9 @@ public class MainActivity extends Activity {
         inputParams.rightMargin = dp(8);
         inputRow.addView(commandInput, inputParams);
 
-        Button sendButton = new Button(this);
-        sendButton.setText("إرسال");
-        sendButton.setContentDescription("إرسال الأمر المكتوب");
+        sendButton = new Button(this);
+        sendButton.setText(getSendButtonLabel(startLang));
+        sendButton.setContentDescription(getSendButtonLabel(startLang));
         sendButton.setAllCaps(false);
         sendButton.setTextSize(13);
         sendButton.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
@@ -345,7 +512,7 @@ public class MainActivity extends Activity {
         dock.setGravity(Gravity.CENTER_VERTICAL);
 
         listen = new Button(this);
-        listen.setText("تحدث مع JEANNE");
+        listen.setText(getTalkButtonLabel(startLang));
         listen.setAllCaps(false);
         listen.setTextSize(15);
         listen.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
@@ -363,8 +530,8 @@ public class MainActivity extends Activity {
         dock.addView(listen, listenParams);
 
         testButton = new Button(this);
-        testButton.setText(getTestButtonLabel());
-        testButton.setContentDescription("اختبار الصوت بالعربية والإنجليزية واليابانية");
+        testButton.setText(getTestButtonLabel(startLang));
+        testButton.setContentDescription(getTestButtonContentDesc(startLang));
         testButton.setAllCaps(false);
         testButton.setTextSize(13);
         testButton.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
@@ -398,9 +565,14 @@ public class MainActivity extends Activity {
     }
 
     private String getTestButtonLabel() {
-        if (testVoiceIndex == 0) return "اختبار AR";
-        if (testVoiceIndex == 1) return "اختبار EN";
-        return "اختبار JA";
+        return getTestButtonLabel(getActiveUiLanguage());
+    }
+
+    private String getTestButtonLabel(AppLanguage uiLang) {
+        String code = testVoiceIndex == 0 ? "AR" : (testVoiceIndex == 1 ? "EN" : "JA");
+        if (uiLang == AppLanguage.ENGLISH) return "Test " + code;
+        if (uiLang == AppLanguage.JAPANESE) return "音声 " + code;
+        return "اختبار " + code;
     }
 
     private void runVoiceTest() {
@@ -423,22 +595,23 @@ public class MainActivity extends Activity {
             orb.setState(newState);
         }
         if (stateDot == null || stateBadge == null) return;
+        AppLanguage uiLang = getActiveUiLanguage();
 
         if (newState == JeanneOrbView.OrbState.LISTENING) {
             stateDot.setBackground(roundedBox(CYAN_GLOW, 0, 0, 6));
-            stateBadge.setText("أستمع إليك");
+            stateBadge.setText(getOrbBadgeLabel(newState, uiLang));
             stateBadge.setTextColor(CYAN_GLOW);
         } else if (newState == JeanneOrbView.OrbState.THINKING) {
             stateDot.setBackground(roundedBox(Color.rgb(122, 168, 255), 0, 0, 6));
-            stateBadge.setText("أفكّر...");
+            stateBadge.setText(getOrbBadgeLabel(newState, uiLang));
             stateBadge.setTextColor(Color.rgb(156, 195, 255));
         } else if (newState == JeanneOrbView.OrbState.SPEAKING) {
             stateDot.setBackground(roundedBox(Color.rgb(112, 224, 255), 0, 0, 6));
-            stateBadge.setText("أتحدّث");
+            stateBadge.setText(getOrbBadgeLabel(newState, uiLang));
             stateBadge.setTextColor(Color.rgb(142, 232, 255));
         } else {
             stateDot.setBackground(roundedBox(ACCENT, 0, 0, 6));
-            stateBadge.setText("جاهزة");
+            stateBadge.setText(getOrbBadgeLabel(newState, uiLang));
             stateBadge.setTextColor(MUTED);
         }
 
@@ -446,11 +619,11 @@ public class MainActivity extends Activity {
             boolean showStop = newState == JeanneOrbView.OrbState.LISTENING;
             listen.setBackground(primaryPillDrawable(showStop));
             if (newState == JeanneOrbView.OrbState.THINKING) {
-                listen.setText("أحلل كلامك...");
+                listen.setText(getThinkingStatus(uiLang));
             } else if (showStop) {
-                listen.setText("إيقاف الاستماع");
+                listen.setText(getStopListeningLabel(uiLang));
             } else {
-                listen.setText("تحدث مع JEANNE");
+                listen.setText(getTalkButtonLabel(uiLang));
             }
         }
     }
@@ -475,6 +648,7 @@ public class MainActivity extends Activity {
         }
         applyOrbState(JeanneOrbView.OrbState.IDLE);
         setStatus("تم إيقاف الاستماع.");
+        WakeWordCoordinator.resumeIfNeeded(this, isListening, activeUtteranceId, tts != null && tts.isSpeaking());
     }
 
     private void submitTypedCommand() {
@@ -484,14 +658,16 @@ public class MainActivity extends Activity {
             : "";
         if (raw.isEmpty()) return;
 
-        commandInput.setText("");
+        clearCommandInputSafely();
         InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
         if (imm != null) {
+            imm.restartInput(commandInput);
             imm.hideSoftInputFromWindow(commandInput.getWindowToken(), 0);
         }
 
         cancelPendingRetry();
         aiGateway.cancelActive();
+        weatherService.cancelActive();
         if (isListening) {
             isListening = false;
             if (recognizer != null) recognizer.cancel();
@@ -520,6 +696,36 @@ public class MainActivity extends Activity {
             orb.postDelayed(pendingDispatchRunnable, 420L);
         } else {
             executeCommandInternal(raw);
+        }
+    }
+
+    private void clearCommandInputSafely() {
+        if (commandInput == null) return;
+        commandInput.clearComposingText();
+        Editable editable = commandInput.getText();
+        if (editable != null) {
+            BaseInputConnection.removeComposingSpans(editable);
+            Object[] spans = editable.getSpans(0, editable.length(), Object.class);
+            if (spans != null) {
+                for (int i = 0; i < spans.length; i++) {
+                    Object span = spans[i];
+                    if (span instanceof TextWatcher
+                            || span instanceof SpanWatcher
+                            || span instanceof NoCopySpan) {
+                        continue;
+                    }
+                    int flags = editable.getSpanFlags(span);
+                    if ((flags & Spanned.SPAN_POINT_MARK_MASK) == Spanned.SPAN_EXCLUSIVE_EXCLUSIVE) {
+                        editable.removeSpan(span);
+                    }
+                }
+            }
+            Selection.removeSelection(editable);
+            if (editable.length() > 0) {
+                editable.delete(0, editable.length());
+            }
+        } else {
+            commandInput.setText("");
         }
     }
 
@@ -647,6 +853,7 @@ public class MainActivity extends Activity {
                 listen.setEnabled(true);
                 applyOrbState(JeanneOrbView.OrbState.IDLE);
                 setStatus(formatSpeechError(code));
+                WakeWordCoordinator.resumeIfNeeded(MainActivity.this, isListening, activeUtteranceId, tts != null && tts.isSpeaking());
             }
 
             public void onResults(Bundle results) {
@@ -670,6 +877,7 @@ public class MainActivity extends Activity {
                     lastPartialText = null;
                     applyOrbState(JeanneOrbView.OrbState.IDLE);
                     setStatus("لم ألتقط كلاماً واضحاً.");
+                    WakeWordCoordinator.resumeIfNeeded(MainActivity.this, isListening, activeUtteranceId, tts != null && tts.isSpeaking());
                 }
             }
 
@@ -723,9 +931,12 @@ public class MainActivity extends Activity {
                             runOnUiThread(new Runnable() {
                                 @Override
                                 public void run() {
-                                    if (utteranceId != null && utteranceId.equals(activeUtteranceId)
-                                            && !isListening) {
-                                        applyOrbState(JeanneOrbView.OrbState.IDLE);
+                                    if (utteranceId != null && utteranceId.equals(activeUtteranceId)) {
+                                        activeUtteranceId = null;
+                                        if (!isListening) {
+                                            applyOrbState(JeanneOrbView.OrbState.IDLE);
+                                            WakeWordCoordinator.resumeIfNeeded(MainActivity.this, isListening, activeUtteranceId, tts != null && tts.isSpeaking());
+                                        }
                                     }
                                 }
                             });
@@ -736,9 +947,12 @@ public class MainActivity extends Activity {
                             runOnUiThread(new Runnable() {
                                 @Override
                                 public void run() {
-                                    if (utteranceId != null && utteranceId.equals(activeUtteranceId)
-                                            && !isListening) {
-                                        applyOrbState(JeanneOrbView.OrbState.IDLE);
+                                    if (utteranceId != null && utteranceId.equals(activeUtteranceId)) {
+                                        activeUtteranceId = null;
+                                        if (!isListening) {
+                                            applyOrbState(JeanneOrbView.OrbState.IDLE);
+                                            WakeWordCoordinator.resumeIfNeeded(MainActivity.this, isListening, activeUtteranceId, tts != null && tts.isSpeaking());
+                                        }
                                     }
                                 }
                             });
@@ -760,6 +974,7 @@ public class MainActivity extends Activity {
     private void startListeningInternal(boolean useCompatibilityFallback) {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
                 != PackageManager.PERMISSION_GRANTED) {
+            awaitingSystemOverlay = true;
             requestPermissions(
                 new String[]{Manifest.permission.RECORD_AUDIO},
                 AUDIO_PERMISSION);
@@ -781,6 +996,8 @@ public class MainActivity extends Activity {
 
         cancelPendingRetry();
         aiGateway.cancelActive();
+        weatherService.cancelActive();
+        WakeWordCoordinator.pauseIfNeeded(this);
         lastPartialText = null;
         currentTurnUsedFallback = useCompatibilityFallback;
         languageManager.resetDetection();
@@ -796,6 +1013,7 @@ public class MainActivity extends Activity {
             isListening = false;
             applyOrbState(JeanneOrbView.OrbState.IDLE);
             setStatus("تعذر بدء الاستماع.");
+            WakeWordCoordinator.resumeIfNeeded(this, isListening, activeUtteranceId, tts != null && tts.isSpeaking());
         }
     }
 
@@ -838,6 +1056,10 @@ public class MainActivity extends Activity {
     }
 
     private void executeCommandInternal(final String raw) {
+        executeCommandInternal(raw, 0);
+    }
+
+    private void executeCommandInternal(final String raw, final int aliasDepth) {
         final AppLanguage replyLang = languageManager.resolveReplyLanguage(raw);
         String normalized = CommandText.normalize(raw);
 
@@ -845,20 +1067,100 @@ public class MainActivity extends Activity {
             aiGateway.clearHistory();
             String reply = getClearChatReply(replyLang);
             addMessage("JEANNE", reply, replyLang);
-            setStatus("آخر أمر (" + replyLang.getDisplayName() + "): " + raw);
+            setStatus(getLastCommandStatus(replyLang, raw));
             speak(reply, replyLang);
             return;
         }
 
-        SkillResponse local = skillRegistry.dispatchLocalOnly(this, raw, replyLang);
-        if (local != null) {
+        if (memoryStore != null) {
+            MemoryCommandHandler.MemoryResult memResult =
+                MemoryCommandHandler.handle(memoryStore, raw, normalized, replyLang);
+            if (memResult != null) {
+                aiGateway.cancelActive();
+                weatherService.cancelActive();
+                if (memResult.memoryChanged) {
+                    aiGateway.setMemoryContext(memoryStore.buildAiContextSummary());
+                }
+                addMessage("JEANNE", memResult.reply, replyLang);
+                setStatus(getLastCommandStatus(replyLang, raw));
+                speak(memResult.reply, replyLang);
+                if (memResult.openManager) {
+                    if (WakeWordCoordinator.isDeviceLocked(this)) {
+                        runAfterUnlock(new Runnable() {
+                            @Override
+                            public void run() {
+                                openMemoryManagerDialog(replyLang);
+                            }
+                        }, replyLang);
+                    } else {
+                        openMemoryManagerDialog(replyLang);
+                    }
+                }
+                return;
+            }
+
+            if (aliasDepth == 0) {
+                String mappedCommand = memoryStore.resolveAlias(normalized);
+                if (mappedCommand != null && !mappedCommand.isEmpty()) {
+                    executeCommandInternal(mappedCommand, 1);
+                    return;
+                }
+            }
+        }
+
+        AssistantMode switchedMode = AssistantMode.parseSwitchCommand(normalized);
+        if (switchedMode != null) {
             aiGateway.cancelActive();
-            addMessage("JEANNE", local.getText(), local.getLanguage());
-            setStatus("آخر أمر (" + local.getLanguage().getDisplayName() + "): " + raw);
-            speak(local.getText(), local.getLanguage());
+            weatherService.cancelActive();
+            switchAssistantMode(switchedMode, replyLang, true);
             return;
         }
 
+        final CommunicationHelper.CommRequest commReq = CommunicationHelper.parse(raw, normalized);
+        if (commReq != null) {
+            aiGateway.cancelActive();
+            weatherService.cancelActive();
+            if (WakeWordCoordinator.isDeviceLocked(this)) {
+                runAfterUnlock(new Runnable() {
+                    @Override
+                    public void run() {
+                        handleCommunicationRequest(commReq, replyLang);
+                    }
+                }, replyLang);
+            } else {
+                handleCommunicationRequest(commReq, replyLang);
+            }
+            return;
+        }
+
+        if (WakeWordCoordinator.isDeviceLocked(this)
+                && skillRegistry.isSensitiveWhenLocked(this, raw, normalized)) {
+            aiGateway.cancelActive();
+            weatherService.cancelActive();
+            runAfterUnlock(new Runnable() {
+                @Override
+                public void run() {
+                    dispatchLocalSkillNow(raw, replyLang);
+                }
+            }, replyLang);
+            return;
+        }
+
+        if (dispatchLocalSkillNow(raw, replyLang)) {
+            return;
+        }
+
+        if (WeatherService.isWeatherCommand(normalized)) {
+            aiGateway.cancelActive();
+            handleWeatherRequest(raw, replyLang);
+            return;
+        }
+
+        if (memoryStore != null && MemoryCommandHandler.captureImplicitPreference(memoryStore, raw)) {
+            aiGateway.setMemoryContext(memoryStore.buildAiContextSummary());
+        }
+
+        weatherService.cancelActive();
         applyOrbState(JeanneOrbView.OrbState.THINKING);
         setStatus(getThinkingStatus(replyLang));
         aiGateway.ask(raw, replyLang, new AiGateway.AiCallback() {
@@ -867,8 +1169,408 @@ public class MainActivity extends Activity {
                 if (isFinishing() || isDestroyed()) return;
                 AppLanguage lang = actualReplyLanguage != null ? actualReplyLanguage : replyLang;
                 addMessage("JEANNE", replyText, lang);
-                setStatus("آخر رد (" + lang.getDisplayName() + "): " + raw);
+                setStatus(getLastReplyStatus(lang, raw));
                 speak(replyText, lang);
+            }
+
+            @Override
+            public void onError(String userMessage) {
+                if (isFinishing() || isDestroyed()) return;
+                addMessage("JEANNE", userMessage, replyLang);
+                setStatus(userMessage);
+                if (!isListening) {
+                    applyOrbState(JeanneOrbView.OrbState.IDLE);
+                    WakeWordCoordinator.resumeIfNeeded(MainActivity.this, isListening, activeUtteranceId, tts != null && tts.isSpeaking());
+                }
+            }
+        });
+    }
+
+    private void handleCommunicationRequest(
+        final CommunicationHelper.CommRequest req,
+        final AppLanguage lang
+    ) {
+        if (req.isPhoneNumber
+                || (req.type == CommunicationHelper.ActionType.SMS && req.recipient.isEmpty())) {
+            launchCommunicationIntent(req, req.recipient, req.phoneNumber, lang);
+            return;
+        }
+
+        if (!CommunicationHelper.hasContactsPermission(this)) {
+            pendingCommRequest = req;
+            pendingCommLang = lang;
+            applyOrbState(JeanneOrbView.OrbState.IDLE);
+            String askMsg = lang == AppLanguage.ENGLISH
+                ? "Allow Contacts permission to look up " + req.recipient + "."
+                : (lang == AppLanguage.JAPANESE
+                    ? req.recipient + "を検索するため、連絡先の許可をお願いします。"
+                    : "اسمح بإذن جهات الاتصال للبحث عن " + req.recipient + ".");
+            addMessage("JEANNE", askMsg, lang);
+            setStatus(askMsg);
+            awaitingSystemOverlay = true;
+            requestPermissions(
+                new String[]{Manifest.permission.READ_CONTACTS},
+                CONTACTS_PERMISSION
+            );
+            return;
+        }
+
+        final String searchingMsg = lang == AppLanguage.ENGLISH
+            ? "Searching contacts for " + req.recipient + "..."
+            : (lang == AppLanguage.JAPANESE
+                ? "「" + req.recipient + "」を連絡先から検索しています..."
+                : "أبحث في جهات الاتصال عن " + req.recipient + "...");
+        setStatus(searchingMsg);
+
+        contactsExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                final List<CommunicationHelper.ContactMatch> matches =
+                    CommunicationHelper.findContacts(getApplicationContext(), req.recipient);
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isFinishing() || isDestroyed()) return;
+                        if (matches.isEmpty()) {
+                            String notFound = lang == AppLanguage.ENGLISH
+                                ? "I couldn't find a contact named \"" + req.recipient + "\". You can also say the phone number directly."
+                                : (lang == AppLanguage.JAPANESE
+                                    ? "「" + req.recipient + "」という連絡先は見つかりませんでした。電話番号を直接伝えても大丈夫です。"
+                                    : "لم أجد جهة اتصال باسم \"" + req.recipient + "\". يمكنك أيضاً قول رقم الهاتف مباشرة.");
+                            addMessage("JEANNE", notFound, lang);
+                            setStatus(notFound);
+                            speak(notFound, lang);
+                            return;
+                        }
+
+                        if (matches.size() == 1) {
+                            CommunicationHelper.ContactMatch only = matches.get(0);
+                            launchCommunicationIntent(req, only.displayName, only.phoneNumber, lang);
+                            return;
+                        }
+
+                        String chooseMsg = lang == AppLanguage.ENGLISH
+                            ? "Found " + matches.size() + " contacts matching \"" + req.recipient + "\". Please choose one."
+                            : (lang == AppLanguage.JAPANESE
+                                ? "「" + req.recipient + "」に一致する連絡先が" + matches.size() + "件見つかりました。選んでください。"
+                                : "وجدت " + matches.size() + " جهات اتصال مطابقة لـ \"" + req.recipient + "\"، اختر واحدة.");
+                        addMessage("JEANNE", chooseMsg, lang);
+                        setStatus(chooseMsg);
+                        speak(chooseMsg, lang);
+                        ContactPickerDialog.show(
+                            MainActivity.this,
+                            req.type,
+                            req.recipient,
+                            matches,
+                            lang,
+                            new ContactPickerDialog.OnContactSelectedListener() {
+                                @Override
+                                public void onContactSelected(CommunicationHelper.ContactMatch match) {
+                                    if (isFinishing() || isDestroyed()) return;
+                                    launchCommunicationIntent(req, match.displayName, match.phoneNumber, lang);
+                                }
+                            }
+                        );
+                    }
+                });
+            }
+        });
+    }
+
+    private void launchCommunicationIntent(
+        CommunicationHelper.CommRequest req,
+        String displayName,
+        String phoneNumber,
+        AppLanguage lang
+    ) {
+        String label = (displayName != null && !displayName.isEmpty()) ? displayName : phoneNumber;
+        if (req.type == CommunicationHelper.ActionType.CALL) {
+            boolean opened = CommunicationHelper.openDialer(this, phoneNumber);
+            String reply;
+            if (lang == AppLanguage.ENGLISH) {
+                reply = opened ? ("Opening the dialer to call " + label + ".") : "Couldn't open the phone dialer.";
+            } else if (lang == AppLanguage.JAPANESE) {
+                reply = opened ? (label + "に電話をかける画面を開きます。") : "電話アプリを開けませんでした。";
+            } else {
+                reply = opened ? ("حاضر، أفتح لوحة الاتصال لـ " + label + ".") : "تعذر فتح تطبيق الهاتف.";
+            }
+            addMessage("JEANNE", reply, lang);
+            setStatus(reply);
+            speak(reply, lang);
+            return;
+        }
+
+        boolean opened = CommunicationHelper.openSmsComposer(this, phoneNumber, req.messageBody);
+        String reply;
+        if (lang == AppLanguage.ENGLISH) {
+            if (!opened) {
+                reply = "Couldn't open the messages app.";
+            } else if (label.isEmpty()) {
+                reply = "Opening your SMS message ready to send.";
+            } else {
+                reply = "Preparing a message to " + label + " ready to send.";
+            }
+        } else if (lang == AppLanguage.JAPANESE) {
+            if (!opened) {
+                reply = "メッセージアプリを開けませんでした。";
+            } else if (label.isEmpty()) {
+                reply = "メッセージ作成画面を開きます。";
+            } else {
+                reply = label + "へのメッセージ画面を開きます。";
+            }
+        } else {
+            if (!opened) {
+                reply = "تعذر فتح تطبيق الرسائل.";
+            } else if (label.isEmpty()) {
+                reply = "أفتح تطبيق الرسائل مع النص جاهزاً للإرسال.";
+            } else {
+                reply = "أجهّز رسالة نصية إلى " + label + " جاهزة للإرسال.";
+            }
+        }
+        addMessage("JEANNE", reply, lang);
+        setStatus(reply);
+        speak(reply, lang);
+    }
+
+    private void openInstalledAppsDialog(String initialQuery) {
+        final AppLanguage uiLang = getActiveUiLanguage();
+        InstalledAppsDialog.show(this, initialQuery, uiLang, new InstalledAppsDialog.OnAppLaunchedListener() {
+            @Override
+            public void onAppLaunched(String appLabel, boolean opened) {
+                if (isFinishing() || isDestroyed()) return;
+                String msg;
+                if (uiLang == AppLanguage.ENGLISH) {
+                    msg = opened ? ("Opening " + appLabel + ".") : ("Couldn't open " + appLabel + ".");
+                } else if (uiLang == AppLanguage.JAPANESE) {
+                    msg = opened ? (appLabel + "を開きます。") : (appLabel + "を開けませんでした。");
+                } else {
+                    msg = opened ? ("حاضر، أفتح " + appLabel + ".") : ("تعذر فتح " + appLabel + ".");
+                }
+                addMessage("JEANNE", msg, uiLang);
+                setStatus(msg);
+                if (opened) {
+                    speak(msg, uiLang);
+                }
+            }
+        });
+    }
+
+    private void refreshLocalizedUi(AppLanguage uiLang) {
+        if (memoryButton != null) {
+            memoryButton.setContentDescription(getMemoryButtonContentDesc(uiLang));
+        }
+        if (appsButton != null) {
+            appsButton.setText(getAppsButtonLabel(uiLang));
+            appsButton.setContentDescription(getAppsButtonContentDesc(uiLang));
+        }
+        if (langButton != null) {
+            langButton.setContentDescription(getLangButtonContentDesc(uiLang));
+        }
+        if (orb != null) {
+            orb.setContentDescription(getTalkButtonLabel(uiLang));
+        }
+        if (commandInput != null) {
+            commandInput.setHint(getInputHint(uiLang));
+        }
+        if (sendButton != null) {
+            String sendText = getSendButtonLabel(uiLang);
+            sendButton.setText(sendText);
+            sendButton.setContentDescription(sendText);
+        }
+        if (testButton != null) {
+            testButton.setText(getTestButtonLabel(uiLang));
+            testButton.setContentDescription(getTestButtonContentDesc(uiLang));
+        }
+        updateModeButton(uiLang);
+        updateWakeButton(uiLang);
+        applyOrbState(orb != null ? orb.getState() : JeanneOrbView.OrbState.IDLE);
+    }
+
+    private String getAppsButtonLabel(AppLanguage lang) {
+        if (lang == AppLanguage.ENGLISH) return "Apps";
+        if (lang == AppLanguage.JAPANESE) return "アプリ";
+        return "التطبيقات";
+    }
+
+    private String getAppsButtonContentDesc(AppLanguage lang) {
+        if (lang == AppLanguage.ENGLISH) return "Search installed apps";
+        if (lang == AppLanguage.JAPANESE) return "インストール済みアプリを検索";
+        return "البحث في التطبيقات المثبتة";
+    }
+
+    private String getLangButtonContentDesc(AppLanguage lang) {
+        if (lang == AppLanguage.ENGLISH) return "Switch language mode";
+        if (lang == AppLanguage.JAPANESE) return "言語モードを切り替え";
+        return "تبديل وضع اللغة";
+    }
+
+    private String getLanguageModeStatus(AppLanguage uiLang) {
+        if (languageManager.isAutoMode()) {
+            if (uiLang == AppLanguage.ENGLISH) return "Language mode: Auto (AR / EN / 日本語)";
+            if (uiLang == AppLanguage.JAPANESE) return "言語モード: 自動検出 (AR / EN / 日本語)";
+            return "وضع اللغة: تعرّف تلقائي (عربي / EN / 日本語)";
+        }
+        String name = languageManager.getManualLanguage().getDisplayName();
+        if (uiLang == AppLanguage.ENGLISH) return "Language mode: " + name;
+        if (uiLang == AppLanguage.JAPANESE) return "言語モード: " + name;
+        return "وضع اللغة: " + name;
+    }
+
+    private String getWelcomeMessage(AppLanguage lang) {
+        if (lang == AppLanguage.ENGLISH) {
+            return "Hi Looka! Speak or type any question or command — e.g., Open Chrome, Apps, or ask anything in Arabic, English, or Japanese.";
+        }
+        if (lang == AppLanguage.JAPANESE) {
+            return "こんにちはLooka！何でも話しかけるか入力してください。「Chromeを開いて」や「アプリ一覧」、質問にも対応しています。";
+        }
+        return "مرحباً Looka! تحدّث أو اكتب أي سؤال أو أمر — مثل: افتح كروم، التطبيقات، أو اسألني أي شيء بالعربية أو الإنجليزية أو اليابانية.";
+    }
+
+    private String getInputHint(AppLanguage lang) {
+        if (lang == AppLanguage.ENGLISH) return "Type a command... (AR / EN / 日本語)";
+        if (lang == AppLanguage.JAPANESE) return "コマンドを入力... (AR / EN / 日本語)";
+        return "اكتب أمراً هنا… (عربي / EN / 日本語)";
+    }
+
+    private String getSendButtonLabel(AppLanguage lang) {
+        if (lang == AppLanguage.ENGLISH) return "Send";
+        if (lang == AppLanguage.JAPANESE) return "送信";
+        return "إرسال";
+    }
+
+    private String getTalkButtonLabel(AppLanguage lang) {
+        if (lang == AppLanguage.ENGLISH) return "Talk to JEANNE";
+        if (lang == AppLanguage.JAPANESE) return "JEANNEに話す";
+        return "تحدث مع JEANNE";
+    }
+
+    private String getStopListeningLabel(AppLanguage lang) {
+        if (lang == AppLanguage.ENGLISH) return "Stop listening";
+        if (lang == AppLanguage.JAPANESE) return "停止";
+        return "إيقاف الاستماع";
+    }
+
+    private String getTestButtonContentDesc(AppLanguage lang) {
+        if (lang == AppLanguage.ENGLISH) return "Test voice in Arabic, English, and Japanese";
+        if (lang == AppLanguage.JAPANESE) return "アラビア語・英語・日本語の音声テスト";
+        return "اختبار الصوت بالعربية والإنجليزية واليابانية";
+    }
+
+    private String getOrbBadgeLabel(JeanneOrbView.OrbState state, AppLanguage lang) {
+        if (state == JeanneOrbView.OrbState.LISTENING) {
+            if (lang == AppLanguage.ENGLISH) return "Listening";
+            if (lang == AppLanguage.JAPANESE) return "聞いています";
+            return "أستمع إليك";
+        }
+        if (state == JeanneOrbView.OrbState.THINKING) {
+            if (lang == AppLanguage.ENGLISH) return "Thinking...";
+            if (lang == AppLanguage.JAPANESE) return "考えています...";
+            return "أفكّر...";
+        }
+        if (state == JeanneOrbView.OrbState.SPEAKING) {
+            if (lang == AppLanguage.ENGLISH) return "Speaking";
+            if (lang == AppLanguage.JAPANESE) return "話しています";
+            return "أتحدّث";
+        }
+        if (lang == AppLanguage.ENGLISH) return "Ready";
+        if (lang == AppLanguage.JAPANESE) return "待機中";
+        return "جاهزة";
+    }
+
+    private String getLastCommandStatus(AppLanguage lang, String raw) {
+        if (lang == AppLanguage.ENGLISH) return "Last command (" + lang.getDisplayName() + "): " + raw;
+        if (lang == AppLanguage.JAPANESE) return "最後のコマンド (" + lang.getDisplayName() + "): " + raw;
+        return "آخر أمر (" + lang.getDisplayName() + "): " + raw;
+    }
+
+    private String getLastReplyStatus(AppLanguage lang, String raw) {
+        if (lang == AppLanguage.ENGLISH) return "Last reply (" + lang.getDisplayName() + "): " + raw;
+        if (lang == AppLanguage.JAPANESE) return "最後の応答 (" + lang.getDisplayName() + "): " + raw;
+        return "آخر رد (" + lang.getDisplayName() + "): " + raw;
+    }
+
+    private AppLanguage getActiveUiLanguage() {
+        AppLanguage manual = languageManager.getManualLanguage();
+        if (manual != null) return manual;
+        AppLanguage detected = languageManager.getLastDetected();
+        return detected != null ? detected : AppLanguage.ARABIC;
+    }
+
+    private String getMemoryButtonContentDesc(AppLanguage lang) {
+        if (lang == AppLanguage.ENGLISH) return "Manage local memory";
+        if (lang == AppLanguage.JAPANESE) return "ローカルメモリ管理";
+        return "إدارة الذاكرة المحلية";
+    }
+
+    private String getModeButtonLabel(AssistantMode mode, AppLanguage lang) {
+        String badge = mode.getShortBadge(lang);
+        if (lang == AppLanguage.ENGLISH) return "Mode: " + badge + " ▾";
+        if (lang == AppLanguage.JAPANESE) return "モード: " + badge + " ▾";
+        return "الوضع: " + badge + " ▾";
+    }
+
+    private void updateModeButton(AppLanguage lang) {
+        if (modeButton == null) return;
+        AssistantMode active = aiGateway.getMode();
+        if (active == null) active = AssistantMode.NORMAL;
+        modeButton.setText(getModeButtonLabel(active, lang));
+        modeButton.setContentDescription(active.getDisplayName(lang));
+        boolean specialized = active != AssistantMode.NORMAL;
+        modeButton.setTextColor(specialized ? CYAN_GLOW : ACCENT_SOFT);
+        modeButton.setBackground(roundedBox(
+            specialized ? Color.rgb(18, 46, 88) : PILL_BG,
+            specialized ? CYAN_GLOW : PILL_BORDER,
+            1,
+            24
+        ));
+    }
+
+    private void switchAssistantMode(AssistantMode mode, AppLanguage lang, boolean speakReply) {
+        AssistantMode target = mode != null ? mode : AssistantMode.NORMAL;
+        aiGateway.setMode(target);
+        updateModeButton(lang);
+        String reply = target.getSwitchReply(lang);
+        addMessage("JEANNE", reply, lang);
+        setStatus(target.getDisplayName(lang));
+        if (speakReply) {
+            speak(reply, lang);
+        }
+    }
+
+    private void openMemoryManagerDialog(final AppLanguage lang) {
+        if (memoryStore == null) return;
+        final AppLanguage uiLang = lang != null ? lang : getActiveUiLanguage();
+        MemoryManagerDialog.show(
+            this,
+            memoryStore,
+            uiLang,
+            new MemoryManagerDialog.OnMemoryChangedListener() {
+                @Override
+                public void onMemoryChanged() {
+                    if (isFinishing() || isDestroyed()) return;
+                    aiGateway.setMemoryContext(memoryStore.buildAiContextSummary());
+                    if (uiLang == AppLanguage.ENGLISH) {
+                        setStatus("Local memory updated and synced.");
+                    } else if (uiLang == AppLanguage.JAPANESE) {
+                        setStatus("ローカルメモリを更新して同期しました。");
+                    } else {
+                        setStatus("تم تحديث الذاكرة المحلية ومزامنتها.");
+                    }
+                }
+            }
+        );
+    }
+
+    private void handleWeatherRequest(final String raw, final AppLanguage replyLang) {
+        final String city = WeatherService.extractCityQuery(raw);
+        WeatherService.WeatherCallback weatherCallback = new WeatherService.WeatherCallback() {
+            @Override
+            public void onSuccess(String reportText, AppLanguage actualLang) {
+                if (isFinishing() || isDestroyed()) return;
+                AppLanguage lang = actualLang != null ? actualLang : replyLang;
+                addMessage("JEANNE", reportText, lang);
+                setStatus("آخر طقس (" + lang.getDisplayName() + "): " + raw);
+                speak(reportText, lang);
             }
 
             @Override
@@ -880,7 +1582,47 @@ public class MainActivity extends Activity {
                     applyOrbState(JeanneOrbView.OrbState.IDLE);
                 }
             }
-        });
+        };
+
+        if (!city.isEmpty()) {
+            applyOrbState(JeanneOrbView.OrbState.THINKING);
+            setStatus(replyLang == AppLanguage.ENGLISH
+                ? "Checking weather for " + city + "..."
+                : (replyLang == AppLanguage.JAPANESE
+                    ? city + "の天気を調べています..."
+                    : "أتحقق من طقس " + city + "..."));
+            weatherService.fetchWeatherForCity(city, replyLang, weatherCallback);
+            return;
+        }
+
+        if (WeatherService.hasLocationPermission(this)) {
+            applyOrbState(JeanneOrbView.OrbState.THINKING);
+            setStatus(replyLang == AppLanguage.ENGLISH
+                ? "Checking weather for your location..."
+                : (replyLang == AppLanguage.JAPANESE
+                    ? "現在地の天気を調べています..."
+                    : "أتحقق من الطقس في موقعك الحالي..."));
+            weatherService.fetchWeatherForCurrentLocation(this, replyLang, weatherCallback);
+            return;
+        }
+
+        pendingWeatherRaw = raw;
+        pendingWeatherLang = replyLang;
+        applyOrbState(JeanneOrbView.OrbState.IDLE);
+        String askPermMsg = replyLang == AppLanguage.ENGLISH
+            ? "Allow location permission to check weather where you are."
+            : (replyLang == AppLanguage.JAPANESE
+                ? "現在地の天気を取得するため、位置情報を許可してください。"
+                : "اسمح بإذن الموقع لمعرفة حالة الطقس في مكانك.");
+        setStatus(askPermMsg);
+        awaitingSystemOverlay = true;
+        requestPermissions(
+            new String[]{
+                Manifest.permission.ACCESS_COARSE_LOCATION,
+                Manifest.permission.ACCESS_FINE_LOCATION
+            },
+            LOCATION_PERMISSION
+        );
     }
 
     private void addMessage(String sender, String message, AppLanguage language) {
@@ -959,6 +1701,7 @@ public class MainActivity extends Activity {
     private void speak(String s, AppLanguage language) {
         if (!ttsReady || tts == null) {
             applyOrbState(JeanneOrbView.OrbState.IDLE);
+            WakeWordCoordinator.resumeIfNeeded(this, isListening, activeUtteranceId, tts != null && tts.isSpeaking());
             return;
         }
 
@@ -975,13 +1718,22 @@ public class MainActivity extends Activity {
                 setStatus("صوت العربية غير مثبت.");
             }
             applyOrbState(JeanneOrbView.OrbState.IDLE);
+            WakeWordCoordinator.resumeIfNeeded(this, isListening, activeUtteranceId, tts != null && tts.isSpeaking());
+            return;
+        }
+
+        String spokenText = TtsTextSanitizer.sanitize(s, target);
+        if (spokenText.isEmpty()) {
+            applyOrbState(JeanneOrbView.OrbState.IDLE);
+            WakeWordCoordinator.resumeIfNeeded(this, isListening, activeUtteranceId, tts != null && tts.isSpeaking());
             return;
         }
 
         activeUtteranceId = "JEANNE_" + (++utteranceCounter);
+        WakeWordCoordinator.pauseIfNeeded(this);
         applyOrbState(JeanneOrbView.OrbState.SPEAKING);
         tts.setLanguage(target.getTtsLocale());
-        tts.speak(s, TextToSpeech.QUEUE_FLUSH, null, activeUtteranceId);
+        tts.speak(spokenText, TextToSpeech.QUEUE_FLUSH, null, activeUtteranceId);
     }
 
     @Override
@@ -989,6 +1741,7 @@ public class MainActivity extends Activity {
         int requestCode, String[] permissions, int[] results
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, results);
+        awaitingSystemOverlay = false;
 
         if (requestCode == AUDIO_PERMISSION &&
                 results.length > 0 &&
@@ -996,11 +1749,95 @@ public class MainActivity extends Activity {
             startListening();
         } else if (requestCode == AUDIO_PERMISSION) {
             setStatus("اسمح باستخدام الميكروفون أولاً.");
+        } else if (requestCode == LOCATION_PERMISSION) {
+            boolean granted = false;
+            if (results != null) {
+                for (int i = 0; i < results.length; i++) {
+                    if (results[i] == PackageManager.PERMISSION_GRANTED) {
+                        granted = true;
+                        break;
+                    }
+                }
+            }
+            String weatherRaw = pendingWeatherRaw;
+            AppLanguage weatherLang = pendingWeatherLang != null ? pendingWeatherLang : AppLanguage.ARABIC;
+            pendingWeatherRaw = null;
+            pendingWeatherLang = null;
+            if (granted && weatherRaw != null) {
+                handleWeatherRequest(weatherRaw, weatherLang);
+            } else if (!granted) {
+                String deniedMsg = weatherLang == AppLanguage.ENGLISH
+                    ? "Location denied. You can still ask with a city name, e.g., \"weather in Paris\"."
+                    : (weatherLang == AppLanguage.JAPANESE
+                        ? "位置情報が拒否されました。「東京の天気」のように都市名で聞けます。"
+                        : "تم رفض إذن الموقع. يمكنك سؤالي باسم المدينة مثل: الطقس في الجزائر.");
+                addMessage("JEANNE", deniedMsg, weatherLang);
+                setStatus(deniedMsg);
+            }
+        } else if (requestCode == CONTACTS_PERMISSION) {
+            boolean granted = results != null && results.length > 0
+                && results[0] == PackageManager.PERMISSION_GRANTED;
+            CommunicationHelper.CommRequest req = pendingCommRequest;
+            AppLanguage commLang = pendingCommLang != null ? pendingCommLang : AppLanguage.ARABIC;
+            pendingCommRequest = null;
+            pendingCommLang = null;
+            if (granted && req != null) {
+                handleCommunicationRequest(req, commLang);
+            } else if (!granted) {
+                String deniedMsg = commLang == AppLanguage.ENGLISH
+                    ? "Contacts permission denied. You can still call or text by saying the phone number directly."
+                    : (commLang == AppLanguage.JAPANESE
+                        ? "連絡先が拒否されました。電話番号を直接言えば電話・SMS画面を開けます。"
+                        : "تم رفض إذن جهات الاتصال. يمكنك الاتصال أو إرسال رسالة بذكر الرقم مباشرة.");
+                addMessage("JEANNE", deniedMsg, commLang);
+                setStatus(deniedMsg);
+            }
+        } else if (requestCode == WAKE_AUDIO_PERMISSION) {
+            boolean granted = results != null && results.length > 0
+                && results[0] == PackageManager.PERMISSION_GRANTED;
+            if (granted) {
+                continueEnableWakeWord();
+            } else {
+                AppLanguage uiLang = getActiveUiLanguage();
+                String msg = uiLang == AppLanguage.ENGLISH
+                    ? "Microphone permission is required for wake-word listening."
+                    : (uiLang == AppLanguage.JAPANESE
+                        ? "ウェイクワード待機にはマイクの許可が必要です。"
+                        : "يلزم إذن الميكروفون لتفعيل الاستماع الدائم لكلمة التنبيه.");
+                setStatus(msg);
+                updateWakeButton(uiLang);
+            }
+        } else if (requestCode == NOTIFICATION_PERMISSION) {
+            boolean granted = results != null && results.length > 0
+                && results[0] == PackageManager.PERMISSION_GRANTED;
+            startWakeWordNow(granted);
         }
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        awaitingSystemOverlay = false;
+        if (!wakeReceiverRegistered) {
+            IntentFilter filter = new IntentFilter(WakeWordService.ACTION_STATE_CHANGED);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(wakeStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(wakeStateReceiver, filter);
+            }
+            wakeReceiverRegistered = true;
+        }
+        updateWakeButton(getActiveUiLanguage());
+    }
+
+    @Override
     protected void onPause() {
+        if (wakeReceiverRegistered) {
+            try {
+                unregisterReceiver(wakeStateReceiver);
+            } catch (RuntimeException ignored) {}
+            wakeReceiverRegistered = false;
+        }
         cancelPendingRetry();
         isListening = false;
         lastPartialText = null;
@@ -1008,13 +1845,266 @@ public class MainActivity extends Activity {
         if (recognizer != null) recognizer.cancel();
         if (listen != null) listen.setEnabled(true);
         applyOrbState(JeanneOrbView.OrbState.IDLE);
+        if (!awaitingSystemOverlay) {
+            WakeWordCoordinator.applyLockScreenWakeFlags(this, false);
+            WakeWordCoordinator.sendResumeIfEnabled(this);
+        }
         super.onPause();
+    }
+
+    private void toggleWakeWordMode() {
+        AppLanguage uiLang = getActiveUiLanguage();
+        if (WakeWordPrefs.isEnabled(this) || WakeWordService.isRunning()) {
+            WakeWordService.stopService(this);
+            updateWakeButton(uiLang);
+            String offMsg = uiLang == AppLanguage.ENGLISH
+                ? "Wake word listening stopped."
+                : (uiLang == AppLanguage.JAPANESE
+                    ? "ウェイクワード待機を停止しました。"
+                    : "تم إيقاف الاستماع الدائم لكلمة التنبيه.");
+            setStatus(offMsg);
+            return;
+        }
+        continueEnableWakeWord();
+    }
+
+    private void continueEnableWakeWord() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                && checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED) {
+            awaitingSystemOverlay = true;
+            requestPermissions(
+                new String[]{Manifest.permission.RECORD_AUDIO},
+                WAKE_AUDIO_PERMISSION
+            );
+            return;
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            awaitingSystemOverlay = true;
+            requestPermissions(
+                new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                NOTIFICATION_PERMISSION
+            );
+            return;
+        }
+
+        startWakeWordNow(true);
+    }
+
+    private void startWakeWordNow(boolean notificationsAllowed) {
+        AppLanguage uiLang = getActiveUiLanguage();
+        boolean started = WakeWordService.startService(this, uiLang);
+        if (isListening || activeUtteranceId != null) {
+            WakeWordCoordinator.sendPause(this);
+        }
+        updateWakeButton(uiLang);
+        if (!started) {
+            String err = uiLang == AppLanguage.ENGLISH
+                ? "Couldn't start wake-word service."
+                : (uiLang == AppLanguage.JAPANESE
+                    ? "ウェイクワードサービスを開始できませんでした。"
+                    : "تعذر تشغيل خدمة الاستماع الدائم.");
+            setStatus(err);
+            return;
+        }
+        if (uiLang == AppLanguage.ENGLISH) {
+            setStatus(notificationsAllowed
+                ? "Wake word ON — say \"JEANNE\" anytime."
+                : "Wake word ON (notifications hidden).");
+        } else if (uiLang == AppLanguage.JAPANESE) {
+            setStatus(notificationsAllowed
+                ? "待機モード ON —「ジャンヌ」と呼びかけてください。"
+                : "待機モード ON（通知は非表示です）。");
+        } else {
+            setStatus(notificationsAllowed
+                ? "تم تفعيل الاستماع الدائم — قل «جين» أو «JEANNE» في أي وقت."
+                : "تم تفعيل الاستماع الدائم (الإشعار مخفي لعدم منح الإذن).");
+        }
+        WakeWordCoordinator.maybeShowBatteryOptimizationHint(this, uiLang);
+    }
+
+    private boolean dispatchLocalSkillNow(String raw, AppLanguage replyLang) {
+        SkillResponse local = skillRegistry.dispatchLocalOnly(this, raw, replyLang);
+        if (local == null) return false;
+        aiGateway.cancelActive();
+        weatherService.cancelActive();
+        addMessage("JEANNE", local.getText(), local.getLanguage());
+        setStatus(getLastCommandStatus(local.getLanguage(), raw));
+        speak(local.getText(), local.getLanguage());
+        String pickerQuery = skillRegistry.consumePendingAppPickerQuery();
+        if (pickerQuery != null) {
+            openInstalledAppsDialog(pickerQuery);
+        }
+        List<AppMatcher.AppEntry> uninstallMatches = skillRegistry.consumePendingUninstallMatches();
+        if (uninstallMatches != null && !uninstallMatches.isEmpty()) {
+            final AppLanguage dialogLang = local.getLanguage();
+            AppManageSkill.showUninstallConfirmDialog(
+                this,
+                uninstallMatches,
+                dialogLang,
+                new AppManageSkill.OnUninstallResultListener() {
+                    @Override
+                    public void onResult(String statusMessage) {
+                        if (isFinishing() || isDestroyed()) return;
+                        addMessage("JEANNE", statusMessage, dialogLang);
+                        setStatus(statusMessage);
+                        speak(statusMessage, dialogLang);
+                    }
+                }
+            );
+        }
+        return true;
+    }
+
+    private void runAfterUnlock(final Runnable action, final AppLanguage lang) {
+        final String prompt = lang == AppLanguage.ENGLISH
+            ? "Please unlock your phone first to continue."
+            : (lang == AppLanguage.JAPANESE
+                ? "続けるには先に画面ロックを解除してください。"
+                : "افتح قفل الهاتف أولاً لإتمام هذا الإجراء.");
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+            if (km != null && km.isKeyguardLocked()) {
+                addMessage("JEANNE", prompt, lang);
+                setStatus(prompt);
+                speak(prompt, lang);
+                awaitingSystemOverlay = true;
+                km.requestDismissKeyguard(this, new KeyguardManager.KeyguardDismissCallback() {
+                    @Override
+                    public void onDismissSucceeded() {
+                        runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                awaitingSystemOverlay = false;
+                                if (!isFinishing() && !isDestroyed() && action != null) {
+                                    action.run();
+                                }
+                            }
+                        });
+                    }
+
+                    @Override
+                    public void onDismissCancelled() {
+                        runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                awaitingSystemOverlay = false;
+                                if (!isFinishing() && !isDestroyed()) {
+                                    setStatus(prompt);
+                                }
+                            }
+                        });
+                    }
+
+                    @Override
+                    public void onDismissError() {
+                        runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                awaitingSystemOverlay = false;
+                                if (!isFinishing() && !isDestroyed()) {
+                                    setStatus(prompt);
+                                }
+                            }
+                        });
+                    }
+                });
+                return;
+            }
+        }
+
+        if (WakeWordCoordinator.isDeviceLocked(this)) {
+            addMessage("JEANNE", prompt, lang);
+            setStatus(prompt);
+            speak(prompt, lang);
+            return;
+        }
+        if (action != null) {
+            action.run();
+        }
+    }
+
+    private void updateWakeButton(AppLanguage lang) {
+        if (wakeButton == null) return;
+        boolean on = WakeWordPrefs.isEnabled(this) || WakeWordService.isRunning();
+        String label;
+        if (lang == AppLanguage.ENGLISH) {
+            label = on ? "● Wake: ON" : "○ Wake: OFF";
+        } else if (lang == AppLanguage.JAPANESE) {
+            label = on ? "● 待機: ON" : "○ 待機: OFF";
+        } else {
+            label = on ? "● جين: مفعّل" : "○ جين: متوقف";
+        }
+        wakeButton.setText(label);
+        wakeButton.setContentDescription(label);
+        wakeButton.setTextColor(on ? Color.rgb(122, 245, 210) : MUTED);
+        wakeButton.setBackground(roundedBox(
+            on ? Color.rgb(14, 52, 62) : PILL_BG,
+            on ? Color.rgb(74, 216, 178) : PILL_BORDER,
+            1,
+            24
+        ));
+    }
+
+    private void handleWakeIntent(Intent intent) {
+        if (intent == null || !intent.getBooleanExtra(WakeWordService.EXTRA_WAKE_TRIGGERED, false)) {
+            return;
+        }
+        intent.removeExtra(WakeWordService.EXTRA_WAKE_TRIGGERED);
+        final String wakeCmd = intent.getStringExtra(WakeWordService.EXTRA_WAKE_COMMAND);
+        intent.removeExtra(WakeWordService.EXTRA_WAKE_COMMAND);
+        final boolean fromLock = intent.getBooleanExtra(WakeWordService.EXTRA_WAKE_FROM_LOCK, false);
+        intent.removeExtra(WakeWordService.EXTRA_WAKE_FROM_LOCK);
+
+        // Allow showing over lock screen & turning screen on only when triggered via wake word.
+        WakeWordCoordinator.applyLockScreenWakeFlags(this, true);
+
+        if (orb == null) return;
+        cancelPendingWakeIntent();
+        if (wakeCmd != null && !wakeCmd.trim().isEmpty()) {
+            final String cleanCmd = wakeCmd.trim();
+            pendingWakeIntentRunnable = new Runnable() {
+                @Override
+                public void run() {
+                    pendingWakeIntentRunnable = null;
+                    if (!isFinishing() && !isDestroyed()) {
+                        command(cleanCmd);
+                    }
+                }
+            };
+            orb.postDelayed(pendingWakeIntentRunnable, fromLock ? 240L : 150L);
+        } else {
+            pendingWakeIntentRunnable = new Runnable() {
+                @Override
+                public void run() {
+                    pendingWakeIntentRunnable = null;
+                    if (!isFinishing() && !isDestroyed()) {
+                        startListening();
+                    }
+                }
+            };
+            orb.postDelayed(pendingWakeIntentRunnable, fromLock ? 320L : 220L);
+        }
+    }
+
+    private void cancelPendingWakeIntent() {
+        if (orb != null && pendingWakeIntentRunnable != null) {
+            orb.removeCallbacks(pendingWakeIntentRunnable);
+        }
+        pendingWakeIntentRunnable = null;
     }
 
     @Override
     protected void onDestroy() {
         cancelPendingRetry();
+        cancelPendingWakeIntent();
         aiGateway.cancelActive();
+        weatherService.cancelActive();
+        contactsExecutor.shutdownNow();
         if (recognizer != null) recognizer.destroy();
 
         if (tts != null) {

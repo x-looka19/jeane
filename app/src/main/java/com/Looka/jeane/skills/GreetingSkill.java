@@ -9,23 +9,46 @@ public class GreetingSkill implements Skill {
 
     @Override
     public boolean canHandle(String normalizedCommand) {
-        return CommandText.containsAny(
-                normalizedCommand,
-                "مرحبا", "السلام عليكم", "سلام",
-                "اهلا", "هاي", "hello", "hi", "hey")
-            || CommandText.containsAnyPhrase(
-                normalizedCommand,
-                "こんにちは", "こんばんは", "おはよう", "やあ", "はじめまして");
+        if (normalizedCommand == null) return false;
+        String trimmed = normalizedCommand.trim();
+        if (trimmed.isEmpty()) return false;
+
+        if (trimmed.equals("こんにちは") || trimmed.equals("こんばんは")
+                || trimmed.equals("おはよう") || trimmed.equals("おはようございます")
+                || trimmed.equals("やあ") || trimmed.equals("はじめまして")
+                || trimmed.equals("おはようジャンヌ") || trimmed.equals("こんにちはジャンヌ")
+                || trimmed.equals("こんばんはジャンヌ")) {
+            return true;
+        }
+
+        String[] words = trimmed.split("\\s+");
+        if (words.length > 3) {
+            return false;
+        }
+
+        if (trimmed.equals("السلام عليكم") || trimmed.equals("سلام عليكم")
+                || trimmed.equals("السلام عليكم ورحمه الله")
+                || trimmed.equals("مرحبا") || trimmed.equals("سلام")
+                || trimmed.equals("اهلا") || trimmed.equals("اهلا بك")
+                || trimmed.equals("اهلا جين") || trimmed.equals("مرحبا جين")
+                || trimmed.equals("هاي") || trimmed.equals("هاي جين")
+                || trimmed.equals("hello") || trimmed.equals("hi") || trimmed.equals("hey")
+                || trimmed.equals("hello jeanne") || trimmed.equals("hi jeanne")
+                || trimmed.equals("hey jeanne") || trimmed.equals("hey there")
+                || trimmed.equals("hi there") || trimmed.equals("hello there")) {
+            return true;
+        }
+        return false;
     }
 
     @Override
     public String execute(Context context, String rawCommand, String normalizedCommand, AppLanguage language) {
         if (language == AppLanguage.ENGLISH) {
-            return "Hello Looka! How can I help you?";
+            return "Hey Looka! Good to hear you — what can I help with today?";
         }
         if (language == AppLanguage.JAPANESE) {
-            return "こんにちはLooka！何かお手伝いできますか？";
+            return "やあLooka！お疲れさま。今日は何を手伝おうか？";
         }
-        return "مرحباً Looka! كيف أستطيع مساعدتك؟";
+        return "أهلاً Looka! يومك سعيد، كيف أقدر أساعدك اليوم؟";
     }
 }
