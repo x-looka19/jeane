@@ -2,17 +2,24 @@ package com.Looka.jeane;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.KeyguardManager;
 import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.MediaStore;
+import android.provider.Settings;
 import android.speech.RecognitionListener;
 import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
@@ -49,19 +56,40 @@ import com.Looka.jeane.core.LanguageManager;
 import com.Looka.jeane.core.SkillRegistry;
 import com.Looka.jeane.core.SkillResponse;
 import com.Looka.jeane.core.TtsTextSanitizer;
+import com.Looka.jeane.memory.ConversationHistoryStore;
+import com.Looka.jeane.memory.IdeaAndRoutineHandler;
+import com.Looka.jeane.memory.IdeaInboxStore;
 import com.Looka.jeane.memory.LocalMemoryStore;
 import com.Looka.jeane.memory.MemoryCommandHandler;
+import com.Looka.jeane.memory.QuickNotesStore;
+import com.Looka.jeane.memory.RoutineStore;
+import com.Looka.jeane.memory.SafFoldersStore;
+import com.Looka.jeane.notify.JeanneNotificationListenerService;
+import com.Looka.jeane.overlay.FloatingOrbPrefs;
+import com.Looka.jeane.overlay.FloatingOrbService;
 import com.Looka.jeane.skills.AppManageSkill;
 import com.Looka.jeane.skills.AppMatcher;
+import com.Looka.jeane.skills.ClipboardNoteSkill;
+import com.Looka.jeane.skills.DailyBriefingSkill;
+import com.Looka.jeane.skills.ExternalAiBridgeSkill;
+import com.Looka.jeane.skills.FileSearchSkill;
+import com.Looka.jeane.skills.NotificationDigestSkill;
 import com.Looka.jeane.ui.ContactPickerDialog;
+import com.Looka.jeane.ui.FileResultsDialog;
+import com.Looka.jeane.ui.HistoryDialog;
+import com.Looka.jeane.ui.IdeaInboxDialog;
 import com.Looka.jeane.ui.InstalledAppsDialog;
 import com.Looka.jeane.ui.JeanneOrbView;
 import com.Looka.jeane.ui.MemoryManagerDialog;
 import com.Looka.jeane.ui.ModePickerDialog;
+import com.Looka.jeane.ui.SettingsDialog;
 import com.Looka.jeane.wake.WakeWordCoordinator;
 import com.Looka.jeane.wake.WakeWordPrefs;
 import com.Looka.jeane.wake.WakeWordService;
 import com.Looka.jeane.weather.WeatherService;
+import com.Looka.jeane.widget.JeanneWidgetProvider;
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -76,6 +104,9 @@ public class MainActivity extends Activity {
     private static final int CONTACTS_PERMISSION = 703;
     private static final int WAKE_AUDIO_PERMISSION = 704;
     private static final int NOTIFICATION_PERMISSION = 705;
+    private static final int REQ_ADD_SAF_FOLDER = 801;
+    private static final int REQ_PICK_IMAGE = 802;
+    private static final int REQ_CAPTURE_IMAGE = 803;
 
     // Deep-ocean contemporary glass palette
     private static final int BG_TOP = Color.rgb(10, 22, 46);
@@ -109,12 +140,15 @@ public class MainActivity extends Activity {
     private Button appsButton;
     private Button sendButton;
     private ImageButton memoryButton;
+    private ImageButton settingsButton;
+    private ImageButton attachImageButton;
     private Button modeButton;
     private Button wakeButton;
     private Button langButton;
     private Button testButton;
     private boolean wakeReceiverRegistered = false;
     private boolean awaitingSystemOverlay = false;
+    private boolean uiInitialized = false;
     private final ExecutorService contactsExecutor = Executors.newSingleThreadExecutor(new ThreadFactory() {
         @Override
         public Thread newThread(Runnable r) {
@@ -123,10 +157,19 @@ public class MainActivity extends Activity {
             return t;
         }
     });
+    private final ExecutorService fileSearchExecutor = Executors.newSingleThreadExecutor(new ThreadFactory() {
+        @Override
+        public Thread newThread(Runnable r) {
+            Thread t = new Thread(r, "jeanne-files");
+            t.setDaemon(true);
+            return t;
+        }
+    });
     private final BroadcastReceiver wakeStateReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
             updateWakeButton(getActiveUiLanguage());
+            JeanneWidgetProvider.refreshAll(context);
         }
     };
 
@@ -148,12 +191,21 @@ public class MainActivity extends Activity {
     private final LanguageManager languageManager = new LanguageManager();
     private final AiGateway aiGateway = new FirebaseAiGateway();
     private final WeatherService weatherService = new WeatherService();
+    private final DailyBriefingSkill dailyBriefingSkill = new DailyBriefingSkill();
     private LocalMemoryStore memoryStore;
+    private QuickNotesStore quickNotesStore;
+    private IdeaInboxStore ideaInboxStore;
+    private RoutineStore routineStore;
+    private ConversationHistoryStore historyStore;
+    private SafFoldersStore safFoldersStore;
 
     private String pendingWeatherRaw = null;
     private AppLanguage pendingWeatherLang = null;
     private CommunicationHelper.CommRequest pendingCommRequest = null;
     private AppLanguage pendingCommLang = null;
+    private FileSearchSkill.SearchRequest pendingFolderSearchAfterPick = null;
+    private String pendingImagePrompt = null;
+    private AppLanguage pendingImageLang = null;
 
     private int dp(int v) {
         return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
@@ -198,15 +250,25 @@ public class MainActivity extends Activity {
         super.onCreate(saved);
         AppCheckHelper.configureAppCheck(this, getIntent());
         memoryStore = new LocalMemoryStore(this);
+        quickNotesStore = new QuickNotesStore(this);
+        ideaInboxStore = new IdeaInboxStore(this);
+        routineStore = new RoutineStore(this);
+        historyStore = new ConversationHistoryStore(this);
+        safFoldersStore = new SafFoldersStore(this);
+        skillRegistry.attachQuickNotesStore(quickNotesStore);
+        skillRegistry.attachSafFoldersStore(safFoldersStore);
         aiGateway.setMemoryContext(memoryStore.buildAiContextSummary());
 
         getWindow().setStatusBarColor(BG_TOP);
         getWindow().setNavigationBarColor(BG_BOTTOM);
 
         makeUI();
+        uiInitialized = true;
+        syncWidgetState(null);
         setupSpeech();
         setupTTS();
         handleWakeIntent(getIntent());
+        handleWidgetIntent(getIntent());
     }
 
     @Override
@@ -214,6 +276,7 @@ public class MainActivity extends Activity {
         super.onNewIntent(intent);
         setIntent(intent);
         handleWakeIntent(intent);
+        handleWidgetIntent(intent);
     }
 
     private void makeUI() {
@@ -301,8 +364,25 @@ public class MainActivity extends Activity {
             }
         });
         LinearLayout.LayoutParams memParams = new LinearLayout.LayoutParams(dp(48), dp(48));
-        memParams.rightMargin = dp(6);
+        memParams.rightMargin = dp(4);
         header.addView(memoryButton, memParams);
+
+        settingsButton = new ImageButton(this);
+        settingsButton.setImageResource(R.drawable.ic_settings);
+        settingsButton.setScaleType(ImageButton.ScaleType.CENTER);
+        settingsButton.setContentDescription(getSettingsButtonContentDesc(getActiveUiLanguage()));
+        settingsButton.setBackground(roundedBox(PILL_BG, PILL_BORDER, 1, 24));
+        settingsButton.setMinimumWidth(dp(48));
+        settingsButton.setMinimumHeight(dp(48));
+        settingsButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openSettingsDialog();
+            }
+        });
+        LinearLayout.LayoutParams setParams = new LinearLayout.LayoutParams(dp(48), dp(48));
+        setParams.rightMargin = dp(4);
+        header.addView(settingsButton, setParams);
 
         appsButton = new Button(this);
         appsButton.setText(getAppsButtonLabel(getActiveUiLanguage()));
@@ -312,7 +392,7 @@ public class MainActivity extends Activity {
         appsButton.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         appsButton.setTextColor(CYAN_GLOW);
         appsButton.setBackground(roundedBox(PILL_BG, PILL_BORDER, 1, 24));
-        appsButton.setPadding(dp(10), 0, dp(10), 0);
+        appsButton.setPadding(dp(8), 0, dp(8), 0);
         appsButton.setMinWidth(dp(48));
         appsButton.setMinHeight(dp(48));
         appsButton.setOnClickListener(new View.OnClickListener() {
@@ -322,7 +402,7 @@ public class MainActivity extends Activity {
             }
         });
         LinearLayout.LayoutParams appsParams = new LinearLayout.LayoutParams(-2, dp(48));
-        appsParams.rightMargin = dp(6);
+        appsParams.rightMargin = dp(4);
         header.addView(appsButton, appsParams);
 
         langButton = new Button(this);
@@ -333,7 +413,7 @@ public class MainActivity extends Activity {
         langButton.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         langButton.setTextColor(ACCENT_SOFT);
         langButton.setBackground(roundedBox(PILL_BG, PILL_BORDER, 1, 24));
-        langButton.setPadding(dp(10), 0, dp(10), 0);
+        langButton.setPadding(dp(8), 0, dp(8), 0);
         langButton.setMinWidth(dp(48));
         langButton.setMinHeight(dp(48));
         langButton.setOnClickListener(new View.OnClickListener() {
@@ -344,6 +424,7 @@ public class MainActivity extends Activity {
                 AppLanguage uiLang = getActiveUiLanguage();
                 refreshLocalizedUi(uiLang);
                 WakeWordCoordinator.updateLanguage(MainActivity.this, uiLang);
+                syncWidgetState(null);
                 setStatus(getLanguageModeStatus(uiLang));
             }
         });
@@ -480,8 +561,28 @@ public class MainActivity extends Activity {
             }
         });
         LinearLayout.LayoutParams inputParams = new LinearLayout.LayoutParams(0, dp(48), 1f);
-        inputParams.rightMargin = dp(8);
+        inputParams.rightMargin = dp(6);
         inputRow.addView(commandInput, inputParams);
+
+        attachImageButton = new ImageButton(this);
+        attachImageButton.setImageResource(R.drawable.ic_image_attach);
+        attachImageButton.setScaleType(ImageButton.ScaleType.CENTER);
+        attachImageButton.setContentDescription(getImageButtonContentDesc(startLang));
+        attachImageButton.setBackground(roundedBox(PILL_BG, PILL_BORDER, 1, 24));
+        attachImageButton.setMinimumWidth(dp(48));
+        attachImageButton.setMinimumHeight(dp(48));
+        attachImageButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String prompt = (commandInput != null && commandInput.getText() != null)
+                    ? commandInput.getText().toString().trim()
+                    : "";
+                showImageSourcePicker(prompt, getActiveUiLanguage());
+            }
+        });
+        LinearLayout.LayoutParams attachParams = new LinearLayout.LayoutParams(dp(48), dp(48));
+        attachParams.rightMargin = dp(6);
+        inputRow.addView(attachImageButton, attachParams);
 
         sendButton = new Button(this);
         sendButton.setText(getSendButtonLabel(startLang));
@@ -491,8 +592,8 @@ public class MainActivity extends Activity {
         sendButton.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         sendButton.setTextColor(WHITE);
         sendButton.setBackground(roundedBox(Color.rgb(23, 59, 111), Color.rgb(63, 136, 232), 1, 24));
-        sendButton.setPadding(dp(16), 0, dp(16), 0);
-        sendButton.setMinWidth(dp(68));
+        sendButton.setPadding(dp(14), 0, dp(14), 0);
+        sendButton.setMinWidth(dp(64));
         sendButton.setMinHeight(dp(48));
         sendButton.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -1056,19 +1157,60 @@ public class MainActivity extends Activity {
     }
 
     private void executeCommandInternal(final String raw) {
-        executeCommandInternal(raw, 0);
+        executeCommandInternal(raw, 0, 0);
     }
 
     private void executeCommandInternal(final String raw, final int aliasDepth) {
+        executeCommandInternal(raw, aliasDepth, 0);
+    }
+
+    private void executeCommandInternal(final String raw, final int aliasDepth, final int routineDepth) {
         final AppLanguage replyLang = languageManager.resolveReplyLanguage(raw);
         String normalized = CommandText.normalize(raw);
 
         if (isClearChatCommand(normalized)) {
-            aiGateway.clearHistory();
-            String reply = getClearChatReply(replyLang);
-            addMessage("JEANNE", reply, replyLang);
-            setStatus(getLastCommandStatus(replyLang, raw));
-            speak(reply, replyLang);
+            clearCurrentConversation(replyLang, raw);
+            return;
+        }
+
+        if (isJeanneSettingsCommand(normalized)) {
+            aiGateway.cancelActive();
+            weatherService.cancelActive();
+            if (WakeWordCoordinator.isDeviceLocked(this)) {
+                runAfterUnlock(new Runnable() {
+                    @Override
+                    public void run() {
+                        openSettingsDialog();
+                    }
+                }, replyLang);
+            } else {
+                String reply = replyLang == AppLanguage.ENGLISH
+                    ? "Opening JEANNE settings."
+                    : (replyLang == AppLanguage.JAPANESE
+                        ? "JEANNEの設定を開きます。"
+                        : "حاضر، أفتح إعدادات JEANNE.");
+                addMessage("JEANNE", reply, replyLang);
+                setStatus(getLastCommandStatus(replyLang, raw));
+                speak(reply, replyLang);
+                openSettingsDialog();
+            }
+            return;
+        }
+
+        if (isAnalyzeImageCommand(normalized)) {
+            aiGateway.cancelActive();
+            weatherService.cancelActive();
+            final String extraPrompt = extractAnalyzeImagePrompt(raw, normalized);
+            if (WakeWordCoordinator.isDeviceLocked(this)) {
+                runAfterUnlock(new Runnable() {
+                    @Override
+                    public void run() {
+                        showImageSourcePicker(extraPrompt, replyLang);
+                    }
+                }, replyLang);
+            } else {
+                showImageSourcePicker(extraPrompt, replyLang);
+            }
             return;
         }
 
@@ -1116,6 +1258,26 @@ public class MainActivity extends Activity {
             return;
         }
 
+        final IdeaAndRoutineHandler.ActionResult irResult = IdeaAndRoutineHandler.handle(
+            ideaInboxStore, routineStore, raw, normalized, routineDepth, replyLang
+        );
+        if (irResult != null) {
+            aiGateway.cancelActive();
+            weatherService.cancelActive();
+            dailyBriefingSkill.cancelActive();
+            if (irResult.sensitiveWhenLocked && WakeWordCoordinator.isDeviceLocked(this)) {
+                runAfterUnlock(new Runnable() {
+                    @Override
+                    public void run() {
+                        handleIdeaOrRoutineResult(irResult, raw, replyLang, routineDepth);
+                    }
+                }, replyLang);
+            } else {
+                handleIdeaOrRoutineResult(irResult, raw, replyLang, routineDepth);
+            }
+            return;
+        }
+
         final CommunicationHelper.CommRequest commReq = CommunicationHelper.parse(raw, normalized);
         if (commReq != null) {
             aiGateway.cancelActive();
@@ -1133,10 +1295,32 @@ public class MainActivity extends Activity {
             return;
         }
 
+        if (DailyBriefingSkill.isBriefingCommand(normalized)) {
+            aiGateway.cancelActive();
+            weatherService.cancelActive();
+            dailyBriefingSkill.buildBriefing(
+                this,
+                memoryStore,
+                weatherService,
+                replyLang,
+                new DailyBriefingSkill.BriefingCallback() {
+                    @Override
+                    public void onReady(String briefingText, AppLanguage language) {
+                        if (isFinishing() || isDestroyed()) return;
+                        addMessage("JEANNE", briefingText, language);
+                        setStatus(getLastCommandStatus(language, raw));
+                        speak(briefingText, language);
+                    }
+                }
+            );
+            return;
+        }
+
         if (WakeWordCoordinator.isDeviceLocked(this)
                 && skillRegistry.isSensitiveWhenLocked(this, raw, normalized)) {
             aiGateway.cancelActive();
             weatherService.cancelActive();
+            dailyBriefingSkill.cancelActive();
             runAfterUnlock(new Runnable() {
                 @Override
                 public void run() {
@@ -1152,6 +1336,7 @@ public class MainActivity extends Activity {
 
         if (WeatherService.isWeatherCommand(normalized)) {
             aiGateway.cancelActive();
+            dailyBriefingSkill.cancelActive();
             handleWeatherRequest(raw, replyLang);
             return;
         }
@@ -1161,15 +1346,36 @@ public class MainActivity extends Activity {
         }
 
         weatherService.cancelActive();
+        dailyBriefingSkill.cancelActive();
+        askAiAndReply(raw, raw, replyLang);
+    }
+
+    private void askAiAndReply(
+        final String promptForAi,
+        final String displayCommand,
+        final AppLanguage replyLang
+    ) {
+        askAiAndReply(promptForAi, displayCommand, replyLang, null);
+    }
+
+    private void askAiAndReply(
+        final String promptForAi,
+        final String displayCommand,
+        final AppLanguage replyLang,
+        final String savePolishedIdeaId
+    ) {
         applyOrbState(JeanneOrbView.OrbState.THINKING);
         setStatus(getThinkingStatus(replyLang));
-        aiGateway.ask(raw, replyLang, new AiGateway.AiCallback() {
+        aiGateway.ask(promptForAi, replyLang, new AiGateway.AiCallback() {
             @Override
             public void onSuccess(String replyText, AppLanguage actualReplyLanguage) {
                 if (isFinishing() || isDestroyed()) return;
                 AppLanguage lang = actualReplyLanguage != null ? actualReplyLanguage : replyLang;
+                if (savePolishedIdeaId != null && ideaInboxStore != null) {
+                    ideaInboxStore.updatePolishedText(savePolishedIdeaId, replyText);
+                }
                 addMessage("JEANNE", replyText, lang);
-                setStatus(getLastReplyStatus(lang, raw));
+                setStatus(getLastReplyStatus(lang, displayCommand));
                 speak(replyText, lang);
             }
 
@@ -1184,6 +1390,76 @@ public class MainActivity extends Activity {
                 }
             }
         });
+    }
+
+    private void handleIdeaOrRoutineResult(
+        final IdeaAndRoutineHandler.ActionResult result,
+        final String raw,
+        final AppLanguage replyLang,
+        final int routineDepth
+    ) {
+        addMessage("JEANNE", result.reply, replyLang);
+        setStatus(getLastCommandStatus(replyLang, raw));
+        speak(result.reply, replyLang);
+
+        if (result.openIdeaInbox && ideaInboxStore != null) {
+            IdeaInboxDialog.show(this, ideaInboxStore, replyLang, new IdeaInboxDialog.IdeaInboxListener() {
+                @Override
+                public void onStatus(String message) {
+                    if (!isFinishing() && !isDestroyed()) {
+                        setStatus(message);
+                    }
+                }
+
+                @Override
+                public void onPolishRequested(IdeaInboxStore.IdeaEntry entry) {
+                    if (isFinishing() || isDestroyed() || entry == null) return;
+                    String prompt = IdeaAndRoutineHandler.buildPolishPrompt(entry.rawText, replyLang);
+                    askAiAndReply(prompt, entry.title, replyLang, entry.id);
+                }
+            });
+            return;
+        }
+        if (result.openHistory && historyStore != null) {
+            HistoryDialog.show(this, historyStore, replyLang, new HistoryDialog.OnStatusListener() {
+                @Override
+                public void onStatus(String message) {
+                    if (!isFinishing() && !isDestroyed()) {
+                        setStatus(message);
+                    }
+                }
+            });
+            return;
+        }
+        if (result.polishAiPrompt != null && !result.polishAiPrompt.isEmpty()) {
+            askAiAndReply(result.polishAiPrompt, raw, replyLang, result.polishIdeaId);
+            return;
+        }
+        if (result.routineSteps != null && !result.routineSteps.isEmpty()) {
+            runRoutineStepsSequentially(result.routineSteps, routineDepth + 1, replyLang);
+        }
+    }
+
+    private void runRoutineStepsSequentially(
+        final List<String> steps,
+        final int nextRoutineDepth,
+        final AppLanguage lang
+    ) {
+        boolean locked = WakeWordCoordinator.isDeviceLocked(this);
+        for (int i = 0; i < steps.size(); i++) {
+            final String step = steps.get(i);
+            String stepNorm = CommandText.normalize(step);
+            if (locked && skillRegistry.isSensitiveWhenLocked(this, step, stepNorm)) {
+                runAfterUnlock(new Runnable() {
+                    @Override
+                    public void run() {
+                        executeCommandInternal(step, 0, nextRoutineDepth);
+                    }
+                }, lang);
+                return;
+            }
+            executeCommandInternal(step, 0, nextRoutineDepth);
+        }
     }
 
     private void handleCommunicationRequest(
@@ -1359,6 +1635,9 @@ public class MainActivity extends Activity {
         if (memoryButton != null) {
             memoryButton.setContentDescription(getMemoryButtonContentDesc(uiLang));
         }
+        if (settingsButton != null) {
+            settingsButton.setContentDescription(getSettingsButtonContentDesc(uiLang));
+        }
         if (appsButton != null) {
             appsButton.setText(getAppsButtonLabel(uiLang));
             appsButton.setContentDescription(getAppsButtonContentDesc(uiLang));
@@ -1371,6 +1650,9 @@ public class MainActivity extends Activity {
         }
         if (commandInput != null) {
             commandInput.setHint(getInputHint(uiLang));
+        }
+        if (attachImageButton != null) {
+            attachImageButton.setContentDescription(getImageButtonContentDesc(uiLang));
         }
         if (sendButton != null) {
             String sendText = getSendButtonLabel(uiLang);
@@ -1532,6 +1814,7 @@ public class MainActivity extends Activity {
         String reply = target.getSwitchReply(lang);
         addMessage("JEANNE", reply, lang);
         setStatus(target.getDisplayName(lang));
+        syncWidgetState(null);
         if (speakReply) {
             speak(reply, lang);
         }
@@ -1627,6 +1910,12 @@ public class MainActivity extends Activity {
 
     private void addMessage(String sender, String message, AppLanguage language) {
         boolean isUser = sender.equals("YOU");
+        if (historyStore != null && ("YOU".equals(sender) || "JEANNE".equals(sender))) {
+            historyStore.recordMessage(sender, message, language);
+        }
+        if (uiInitialized && "JEANNE".equals(sender) && message != null && !message.trim().isEmpty()) {
+            syncWidgetState(message);
+        }
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -1828,6 +2117,7 @@ public class MainActivity extends Activity {
             wakeReceiverRegistered = true;
         }
         updateWakeButton(getActiveUiLanguage());
+        FloatingOrbService.sendHide(this);
     }
 
     @Override
@@ -1848,6 +2138,7 @@ public class MainActivity extends Activity {
         if (!awaitingSystemOverlay) {
             WakeWordCoordinator.applyLockScreenWakeFlags(this, false);
             WakeWordCoordinator.sendResumeIfEnabled(this);
+            FloatingOrbService.sendShow(this);
         }
         super.onPause();
     }
@@ -1857,6 +2148,7 @@ public class MainActivity extends Activity {
         if (WakeWordPrefs.isEnabled(this) || WakeWordService.isRunning()) {
             WakeWordService.stopService(this);
             updateWakeButton(uiLang);
+            JeanneWidgetProvider.refreshAll(this);
             String offMsg = uiLang == AppLanguage.ENGLISH
                 ? "Wake word listening stopped."
                 : (uiLang == AppLanguage.JAPANESE
@@ -1901,6 +2193,7 @@ public class MainActivity extends Activity {
             WakeWordCoordinator.sendPause(this);
         }
         updateWakeButton(uiLang);
+        JeanneWidgetProvider.refreshAll(this);
         if (!started) {
             String err = uiLang == AppLanguage.ENGLISH
                 ? "Couldn't start wake-word service."
@@ -1931,6 +2224,7 @@ public class MainActivity extends Activity {
         if (local == null) return false;
         aiGateway.cancelActive();
         weatherService.cancelActive();
+        dailyBriefingSkill.cancelActive();
         addMessage("JEANNE", local.getText(), local.getLanguage());
         setStatus(getLastCommandStatus(local.getLanguage(), raw));
         speak(local.getText(), local.getLanguage());
@@ -1955,6 +2249,66 @@ public class MainActivity extends Activity {
                     }
                 }
             );
+        }
+        String clipboardAiPrompt = skillRegistry.consumePendingAiPrompt();
+        if (clipboardAiPrompt != null && !clipboardAiPrompt.isEmpty()) {
+            askAiAndReply(clipboardAiPrompt, raw, local.getLanguage());
+        }
+        if (skillRegistry.consumePendingClearNotesConfirm() && quickNotesStore != null) {
+            final AppLanguage dialogLang = local.getLanguage();
+            ClipboardNoteSkill.showClearNotesConfirmDialog(
+                this,
+                quickNotesStore,
+                dialogLang,
+                new ClipboardNoteSkill.OnClearNotesResultListener() {
+                    @Override
+                    public void onResult(String statusMessage) {
+                        if (isFinishing() || isDestroyed()) return;
+                        addMessage("JEANNE", statusMessage, dialogLang);
+                        setStatus(statusMessage);
+                        speak(statusMessage, dialogLang);
+                    }
+                }
+            );
+        }
+        final FileSearchSkill.SearchRequest fileSearchReq = skillRegistry.consumePendingFileSearchRequest();
+        final boolean needAddFolder = skillRegistry.consumePendingAddFolderRequest();
+        if (needAddFolder) {
+            pendingFolderSearchAfterPick = fileSearchReq;
+            launchSafFolderPicker(local.getLanguage());
+        } else if (fileSearchReq != null) {
+            runFileSearch(fileSearchReq, local.getLanguage());
+        }
+        ExternalAiBridgeSkill.BridgeRequest missingExtAi = skillRegistry.consumePendingExternalAiFallback();
+        if (missingExtAi != null) {
+            final AppLanguage dialogLang = local.getLanguage();
+            ExternalAiBridgeSkill.showMissingAppDialog(
+                this,
+                missingExtAi,
+                dialogLang,
+                new ExternalAiBridgeSkill.FallbackActionListener() {
+                    @Override
+                    public void onContinueWithJeanne(String prompt, AppLanguage lang) {
+                        if (isFinishing() || isDestroyed()) return;
+                        askAiAndReply(prompt, prompt, lang);
+                    }
+
+                    @Override
+                    public void onStatus(String message) {
+                        if (!isFinishing() && !isDestroyed()) {
+                            setStatus(message);
+                        }
+                    }
+                }
+            );
+        }
+        if (skillRegistry.consumePendingNotificationSettingsPrompt()) {
+            awaitingSystemOverlay = true;
+            NotificationDigestSkill.showEnableListenerDialog(this, local.getLanguage());
+        }
+        String notifAiPrompt = skillRegistry.consumePendingNotificationDigestAiPrompt();
+        if (notifAiPrompt != null && !notifAiPrompt.isEmpty()) {
+            askAiAndReply(notifAiPrompt, raw, local.getLanguage());
         }
         return true;
     }
@@ -2091,11 +2445,635 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void handleWidgetIntent(Intent intent) {
+        if (intent == null || !intent.getBooleanExtra(JeanneWidgetProvider.EXTRA_START_VOICE_FROM_WIDGET, false)) {
+            return;
+        }
+        intent.removeExtra(JeanneWidgetProvider.EXTRA_START_VOICE_FROM_WIDGET);
+        if (orb == null) return;
+        cancelPendingWakeIntent();
+        pendingWakeIntentRunnable = new Runnable() {
+            @Override
+            public void run() {
+                pendingWakeIntentRunnable = null;
+                if (!isFinishing() && !isDestroyed()) {
+                    startListening();
+                }
+            }
+        };
+        orb.postDelayed(pendingWakeIntentRunnable, 180L);
+    }
+
+    private void syncWidgetState(String lastReply) {
+        AppLanguage uiLang = getActiveUiLanguage();
+        AssistantMode mode = aiGateway.getMode();
+        if (mode == null) mode = AssistantMode.NORMAL;
+        if (lastReply != null) {
+            JeanneWidgetProvider.saveSnapshot(this, uiLang, mode, lastReply);
+        } else {
+            JeanneWidgetProvider.saveSnapshot(this, uiLang, mode);
+        }
+        JeanneWidgetProvider.refreshAll(this);
+    }
+
+    private boolean isJeanneSettingsCommand(String normalized) {
+        if (normalized == null || normalized.isEmpty() || normalized.length() > 40) {
+            return false;
+        }
+        return CommandText.containsAnyPhrase(
+            normalized,
+            "اعدادات جين", "إعدادات جين", "اعدادات jeanne", "إعدادات jeanne",
+            "اعدادات المساعد", "إعدادات المساعد", "اعدادات التطبيق", "إعدادات التطبيق",
+            "jeanne settings", "jean settings", "assistant settings", "app settings",
+            "jeanne設定", "ジェーン設定", "ジャンヌ設定", "アプリ設定"
+        );
+    }
+
+    private String getSettingsButtonContentDesc(AppLanguage lang) {
+        if (lang == AppLanguage.ENGLISH) return "Open JEANNE settings";
+        if (lang == AppLanguage.JAPANESE) return "JEANNE設定を開く";
+        return "فتح إعدادات JEANNE";
+    }
+
+    private void clearCurrentConversation(AppLanguage replyLang, String statusSource) {
+        aiGateway.clearHistory();
+        if (historyStore != null) {
+            historyStore.startNewSession();
+        }
+        JeanneWidgetProvider.clearLastReply(this);
+        String reply = getClearChatReply(replyLang);
+        addMessage("JEANNE", reply, replyLang);
+        setStatus(statusSource != null ? getLastCommandStatus(replyLang, statusSource) : reply);
+        speak(reply, replyLang);
+    }
+
+    private void openSettingsDialog() {
+        final AppLanguage uiLang = getActiveUiLanguage();
+        AssistantMode mode = aiGateway.getMode();
+        if (mode == null) mode = AssistantMode.NORMAL;
+        SettingsDialog.show(this, uiLang, mode, new SettingsDialog.SettingsActionListener() {
+            @Override
+            public void onSelectLanguage(AppLanguage language) {
+                if (isFinishing() || isDestroyed()) return;
+                languageManager.setManualLanguage(language);
+                if (langButton != null) {
+                    langButton.setText(getCompactLangLabel());
+                }
+                AppLanguage active = getActiveUiLanguage();
+                refreshLocalizedUi(active);
+                WakeWordCoordinator.updateLanguage(MainActivity.this, active);
+                syncWidgetState(null);
+                setStatus(getLanguageModeStatus(active));
+            }
+
+            @Override
+            public void onOpenModePicker() {
+                if (isFinishing() || isDestroyed()) return;
+                final AppLanguage lang = getActiveUiLanguage();
+                ModePickerDialog.show(
+                    MainActivity.this,
+                    aiGateway.getMode(),
+                    lang,
+                    new ModePickerDialog.OnModeSelectedListener() {
+                        @Override
+                        public void onModeSelected(AssistantMode selected) {
+                            switchAssistantMode(selected, lang, true);
+                        }
+                    }
+                );
+            }
+
+            @Override
+            public void onTestVoice() {
+                if (isFinishing() || isDestroyed()) return;
+                AppLanguage lang = getActiveUiLanguage();
+                if (lang == AppLanguage.ENGLISH) {
+                    speak("Hello Looka, this is JEANNE.", AppLanguage.ENGLISH);
+                } else if (lang == AppLanguage.JAPANESE) {
+                    speak("こんにちは、Looka。これは日本語の音声テストです。", AppLanguage.JAPANESE);
+                } else {
+                    speak("مرحباً، هذا اختبار الصوت العربي.", AppLanguage.ARABIC);
+                }
+            }
+
+            @Override
+            public void onClearCurrentChat() {
+                if (isFinishing() || isDestroyed()) return;
+                clearCurrentConversation(getActiveUiLanguage(), null);
+            }
+
+            @Override
+            public void onToggleWakeWord() {
+                if (isFinishing() || isDestroyed()) return;
+                toggleWakeWordMode();
+            }
+
+            @Override
+            public void onOpenBatterySettings() {
+                if (isFinishing() || isDestroyed()) return;
+                try {
+                    awaitingSystemOverlay = true;
+                    startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                } catch (RuntimeException ignored) {
+                    awaitingSystemOverlay = false;
+                    AppLanguage lang = getActiveUiLanguage();
+                    setStatus(lang == AppLanguage.ENGLISH
+                        ? "Couldn't open battery settings on this device."
+                        : (lang == AppLanguage.JAPANESE
+                            ? "この端末でバッテリー設定を開けませんでした。"
+                            : "تعذر فتح إعدادات البطارية على هذا الجهاز."));
+                }
+            }
+
+            @Override
+            public void onToggleFloatingOrb() {
+                if (isFinishing() || isDestroyed()) return;
+                AppLanguage lang = getActiveUiLanguage();
+                if (!FloatingOrbService.canDrawOverlays(MainActivity.this)) {
+                    awaitingSystemOverlay = true;
+                    boolean opened = FloatingOrbService.openOverlayPermissionSettings(MainActivity.this);
+                    if (!opened) awaitingSystemOverlay = false;
+                    setStatus(lang == AppLanguage.ENGLISH
+                        ? "Allow \"Display over other apps\" to enable the floating orb."
+                        : (lang == AppLanguage.JAPANESE
+                            ? "フローティングアイコンを使うには「他のアプリの上に表示」を許可してください。"
+                            : "اسمح بعرض JEANNE فوق التطبيقات لتفعيل الأيقونة العائمة."));
+                    return;
+                }
+                if (FloatingOrbPrefs.isEnabled(MainActivity.this) || FloatingOrbService.isRunning()) {
+                    FloatingOrbService.stopService(MainActivity.this);
+                    setStatus(lang == AppLanguage.ENGLISH
+                        ? "Floating orb stopped."
+                        : (lang == AppLanguage.JAPANESE
+                            ? "フローティングアイコンを停止しました。"
+                            : "تم إيقاف الأيقونة العائمة."));
+                } else {
+                    boolean ok = FloatingOrbService.startService(MainActivity.this);
+                    if (ok) {
+                        FloatingOrbService.sendHide(MainActivity.this);
+                        setStatus(lang == AppLanguage.ENGLISH
+                            ? "Floating orb ON — appears when you leave JEANNE."
+                            : (lang == AppLanguage.JAPANESE
+                                ? "フローティングアイコン ON — アプリを閉じると表示されます。"
+                                : "تم تفعيل الأيقونة العائمة — ستظهر عند مغادرة JEANNE."));
+                    } else {
+                        setStatus(lang == AppLanguage.ENGLISH
+                            ? "Couldn't start floating orb."
+                            : (lang == AppLanguage.JAPANESE
+                                ? "フローティングアイコンを開始できませんでした。"
+                                : "تعذر تشغيل الأيقونة العائمة."));
+                    }
+                }
+            }
+
+            @Override
+            public void onOpenNotificationListenerSettings() {
+                if (isFinishing() || isDestroyed()) return;
+                awaitingSystemOverlay = true;
+                boolean opened = JeanneNotificationListenerService.openNotificationListenerSettings(MainActivity.this);
+                if (!opened) {
+                    awaitingSystemOverlay = false;
+                    AppLanguage lang = getActiveUiLanguage();
+                    setStatus(lang == AppLanguage.ENGLISH
+                        ? "Couldn't open notification access settings."
+                        : (lang == AppLanguage.JAPANESE
+                            ? "通知アクセス設定を開けませんでした。"
+                            : "تعذر فتح إعدادات قراءة الإشعارات."));
+                }
+            }
+
+            @Override
+            public void onOpenMemoryManager() {
+                if (isFinishing() || isDestroyed()) return;
+                openMemoryManagerDialog(getActiveUiLanguage());
+            }
+
+            @Override
+            public void onOpenIdeaInbox() {
+                if (isFinishing() || isDestroyed() || ideaInboxStore == null) return;
+                final AppLanguage lang = getActiveUiLanguage();
+                IdeaInboxDialog.show(MainActivity.this, ideaInboxStore, lang, new IdeaInboxDialog.IdeaInboxListener() {
+                    @Override
+                    public void onStatus(String message) {
+                        if (!isFinishing() && !isDestroyed()) {
+                            setStatus(message);
+                        }
+                    }
+
+                    @Override
+                    public void onPolishRequested(IdeaInboxStore.IdeaEntry entry) {
+                        if (isFinishing() || isDestroyed() || entry == null) return;
+                        String prompt = IdeaAndRoutineHandler.buildPolishPrompt(entry.rawText, lang);
+                        askAiAndReply(prompt, entry.title, lang, entry.id);
+                    }
+                });
+            }
+
+            @Override
+            public void onOpenHistory() {
+                if (isFinishing() || isDestroyed() || historyStore == null) return;
+                HistoryDialog.show(MainActivity.this, historyStore, getActiveUiLanguage(), new HistoryDialog.OnStatusListener() {
+                    @Override
+                    public void onStatus(String message) {
+                        if (!isFinishing() && !isDestroyed()) {
+                            setStatus(message);
+                        }
+                    }
+                });
+            }
+
+            @Override
+            public void onOpenInstalledApps() {
+                if (isFinishing() || isDestroyed()) return;
+                openInstalledAppsDialog("");
+            }
+        });
+    }
+
     private void cancelPendingWakeIntent() {
         if (orb != null && pendingWakeIntentRunnable != null) {
             orb.removeCallbacks(pendingWakeIntentRunnable);
         }
         pendingWakeIntentRunnable = null;
+    }
+
+    private String getImageButtonContentDesc(AppLanguage lang) {
+        if (lang == AppLanguage.ENGLISH) return "Analyze photo or capture image";
+        if (lang == AppLanguage.JAPANESE) return "画像を分析または撮影";
+        return "تحليل صورة أو التقاط صورة بالكاميرا";
+    }
+
+    private boolean isAnalyzeImageCommand(String normalized) {
+        if (normalized == null || normalized.isEmpty()) return false;
+        return CommandText.containsAnyPhrase(
+            normalized,
+            "حلل صوره", "حلل صورة", "اشرح صوره", "اشرح صورة",
+            "تحليل صوره", "تحليل صورة", "شرح صوره", "شرح صورة",
+            "اقرا صوره", "اقرأ صورة", "افحص صوره", "افحص صورة",
+            "analyze image", "analyze photo", "explain image", "explain photo",
+            "describe image", "describe photo", "scan image",
+            "画像を解説", "画像を分析", "画像を説明", "写真を解説", "写真を分析"
+        );
+    }
+
+    private String extractAnalyzeImagePrompt(String raw, String normalized) {
+        if (raw == null) return "";
+        String trimmed = raw.trim();
+        String lower = trimmed.toLowerCase(Locale.ROOT);
+        String[] shortExact = new String[]{
+            "حلل صورة", "حلّل صورة", "حلل صوره", "اشرح صورة", "اشرح صوره",
+            "تحليل صورة", "analyze image", "analyze photo", "explain image",
+            "画像を解説", "画像を分析"
+        };
+        for (int i = 0; i < shortExact.length; i++) {
+            if (lower.equals(shortExact[i].toLowerCase(Locale.ROOT))) {
+                return "";
+            }
+        }
+        return trimmed;
+    }
+
+    private void showImageSourcePicker(final String optionalPrompt, final AppLanguage language) {
+        final AppLanguage lang = language != null ? language : getActiveUiLanguage();
+        final boolean isRtl = (lang == AppLanguage.ARABIC);
+        pendingImagePrompt = optionalPrompt != null ? optionalPrompt.trim() : "";
+        pendingImageLang = lang;
+
+        String[] items = new String[]{
+            lang == AppLanguage.ENGLISH
+                ? "Capture photo with camera"
+                : (lang == AppLanguage.JAPANESE ? "カメラで撮影する" : "التقاط صورة بالكاميرا"),
+            lang == AppLanguage.ENGLISH
+                ? "Choose image from device"
+                : (lang == AppLanguage.JAPANESE ? "端末から画像を選ぶ" : "اختيار صورة من الجهاز")
+        };
+
+        final AlertDialog dialog = new AlertDialog.Builder(this)
+            .setTitle(lang == AppLanguage.ENGLISH
+                ? "Analyze Image"
+                : (lang == AppLanguage.JAPANESE ? "画像を分析" : "تحليل صورة بالذكاء الاصطناعي"))
+            .setItems(items, new DialogInterface.OnClickListener() {
+                @Override
+                public void onClick(DialogInterface d, int which) {
+                    if (which == 0) {
+                        launchSystemCameraForVision(lang);
+                    } else {
+                        launchImageDocumentPicker(lang);
+                    }
+                }
+            })
+            .setNegativeButton(lang == AppLanguage.ENGLISH
+                ? "Cancel"
+                : (lang == AppLanguage.JAPANESE ? "キャンセル" : "إلغاء"), null)
+            .create();
+        dialog.setOnShowListener(new DialogInterface.OnShowListener() {
+            @Override
+            public void onShow(DialogInterface d) {
+                if (dialog.getWindow() != null && dialog.getWindow().getDecorView() != null
+                        && Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1) {
+                    dialog.getWindow().getDecorView().setLayoutDirection(
+                        isRtl ? View.LAYOUT_DIRECTION_RTL : View.LAYOUT_DIRECTION_LTR
+                    );
+                }
+            }
+        });
+        dialog.show();
+    }
+
+    private void launchSystemCameraForVision(AppLanguage lang) {
+        try {
+            Intent intent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+            awaitingSystemOverlay = true;
+            startActivityForResult(intent, REQ_CAPTURE_IMAGE);
+        } catch (RuntimeException ignored) {
+            awaitingSystemOverlay = false;
+            setStatus(lang == AppLanguage.ENGLISH
+                ? "No camera app available."
+                : (lang == AppLanguage.JAPANESE ? "カメラアプリが見つかりません。" : "لا يوجد تطبيق كاميرا متاح."));
+        }
+    }
+
+    private void launchImageDocumentPicker(AppLanguage lang) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("image/*");
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            awaitingSystemOverlay = true;
+            startActivityForResult(intent, REQ_PICK_IMAGE);
+        } catch (RuntimeException ignored) {
+            awaitingSystemOverlay = false;
+            setStatus(lang == AppLanguage.ENGLISH
+                ? "Couldn't open image picker."
+                : (lang == AppLanguage.JAPANESE ? "画像ピッカーを開けませんでした。" : "تعذر فتح منتقي الصور."));
+        }
+    }
+
+    private void launchSafFolderPicker(AppLanguage lang) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            awaitingSystemOverlay = true;
+            startActivityForResult(intent, REQ_ADD_SAF_FOLDER);
+        } catch (RuntimeException ignored) {
+            awaitingSystemOverlay = false;
+            setStatus(lang == AppLanguage.ENGLISH
+                ? "Couldn't open folder picker on this device."
+                : (lang == AppLanguage.JAPANESE ? "フォルダ選択を開けませんでした。" : "تعذر فتح منتقي المجلدات على هذا الجهاز."));
+        }
+    }
+
+    private void runFileSearch(final FileSearchSkill.SearchRequest request, final AppLanguage lang) {
+        if (safFoldersStore == null) return;
+        FileSearchSkill.searchInBackground(
+            this,
+            safFoldersStore,
+            request,
+            fileSearchExecutor,
+            new FileSearchSkill.SearchCallback() {
+                @Override
+                public void onResults(List<FileSearchSkill.FileEntry> results, boolean noFoldersConfigured) {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (noFoldersConfigured) {
+                        pendingFolderSearchAfterPick = request;
+                        launchSafFolderPicker(lang);
+                        return;
+                    }
+                    FileResultsDialog.show(
+                        MainActivity.this,
+                        results,
+                        request != null ? request.displayLabel : "",
+                        safFoldersStore.size(),
+                        lang,
+                        new FileResultsDialog.FileResultsListener() {
+                            @Override
+                            public void onAskJeanne(FileSearchSkill.FileEntry entry) {
+                                askJeanneAboutFile(entry, lang);
+                            }
+
+                            @Override
+                            public void onAddFolderRequested() {
+                                pendingFolderSearchAfterPick = null;
+                                launchSafFolderPicker(lang);
+                            }
+
+                            @Override
+                            public void onStatus(String message) {
+                                if (!isFinishing() && !isDestroyed()) {
+                                    setStatus(message);
+                                }
+                            }
+                        }
+                    );
+                }
+            }
+        );
+    }
+
+    private void askJeanneAboutFile(final FileSearchSkill.FileEntry entry, final AppLanguage lang) {
+        if (entry == null) return;
+        if (FileSearchSkill.isImageFile(entry)) {
+            decodeImageAndAnalyze(entry.uri, entry.displayName, "", lang);
+            return;
+        }
+        if (FileSearchSkill.isTextFile(entry)) {
+            applyOrbState(JeanneOrbView.OrbState.THINKING);
+            setStatus(getThinkingStatus(lang));
+            fileSearchExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    final String preview = FileSearchSkill.readTextPreview(MainActivity.this, entry.uri, 6000);
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (isFinishing() || isDestroyed()) return;
+                            if (preview.isEmpty()) {
+                                applyOrbState(JeanneOrbView.OrbState.IDLE);
+                                setStatus(lang == AppLanguage.ENGLISH
+                                    ? "Couldn't read text from that file."
+                                    : (lang == AppLanguage.JAPANESE ? "ファイルからテキストを読み取れませんでした。" : "تعذر قراءة النص من هذا الملف."));
+                                return;
+                            }
+                            String prompt = lang == AppLanguage.ENGLISH
+                                ? ("Explain or summarize this file (" + entry.displayName + "):\n\n" + preview)
+                                : (lang == AppLanguage.JAPANESE
+                                    ? ("このファイル (" + entry.displayName + ") の内容を簡潔に説明または要約してください:\n\n" + preview)
+                                    : ("اشرح أو لخّص محتوى هذا الملف (" + entry.displayName + "):\n\n" + preview));
+                            askAiAndReply(prompt, entry.displayName, lang);
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    private void decodeImageAndAnalyze(
+        final Uri uri,
+        final String displayLabel,
+        final String prompt,
+        final AppLanguage lang
+    ) {
+        if (uri == null) return;
+        applyOrbState(JeanneOrbView.OrbState.THINKING);
+        setStatus(getThinkingStatus(lang));
+        fileSearchExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                final Bitmap decoded = decodeBoundedBitmap(uri, 1024);
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isFinishing() || isDestroyed()) return;
+                        if (decoded == null) {
+                            applyOrbState(JeanneOrbView.OrbState.IDLE);
+                            setStatus(lang == AppLanguage.ENGLISH
+                                ? "Couldn't load the selected image."
+                                : (lang == AppLanguage.JAPANESE ? "画像を読み込めませんでした。" : "تعذر تحميل الصورة المختارة."));
+                            return;
+                        }
+                        sendImageToVisionAi(decoded, prompt, displayLabel, lang);
+                    }
+                });
+            }
+        });
+    }
+
+    private Bitmap decodeBoundedBitmap(Uri uri, int maxDimPx) {
+        InputStream boundsStream = null;
+        InputStream decodeStream = null;
+        try {
+            boundsStream = getContentResolver().openInputStream(uri);
+            if (boundsStream == null) return null;
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeStream(boundsStream, null, bounds);
+            boundsStream.close();
+            boundsStream = null;
+
+            int sample = 1;
+            int w = bounds.outWidth;
+            int h = bounds.outHeight;
+            if (w > maxDimPx || h > maxDimPx) {
+                int halfW = w / 2;
+                int halfH = h / 2;
+                while ((halfW / sample) >= maxDimPx || (halfH / sample) >= maxDimPx) {
+                    sample *= 2;
+                }
+            }
+
+            decodeStream = getContentResolver().openInputStream(uri);
+            if (decodeStream == null) return null;
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = sample;
+            return BitmapFactory.decodeStream(decodeStream, null, opts);
+        } catch (IOException ignored) {
+            return null;
+        } catch (RuntimeException ignored) {
+            return null;
+        } finally {
+            if (boundsStream != null) {
+                try { boundsStream.close(); } catch (IOException ignored) {}
+            }
+            if (decodeStream != null) {
+                try { decodeStream.close(); } catch (IOException ignored) {}
+            }
+        }
+    }
+
+    private void sendImageToVisionAi(
+        Bitmap bitmap,
+        String prompt,
+        final String displayLabel,
+        final AppLanguage lang
+    ) {
+        final String label = (prompt != null && !prompt.trim().isEmpty())
+            ? prompt.trim()
+            : (displayLabel != null && !displayLabel.trim().isEmpty()
+                ? displayLabel.trim()
+                : (lang == AppLanguage.ENGLISH
+                    ? "[Image analysis]"
+                    : (lang == AppLanguage.JAPANESE ? "[画像分析]" : "[تحليل صورة]")));
+
+        addMessage("YOU", label, lang);
+        if (commandInput != null && prompt != null && !prompt.trim().isEmpty()) {
+            commandInput.setText("");
+        }
+        applyOrbState(JeanneOrbView.OrbState.THINKING);
+        setStatus(getThinkingStatus(lang));
+
+        aiGateway.askWithImage(bitmap, prompt, lang, new AiGateway.AiCallback() {
+            @Override
+            public void onSuccess(String replyText, AppLanguage actualReplyLanguage) {
+                if (isFinishing() || isDestroyed()) return;
+                AppLanguage replyLang = actualReplyLanguage != null ? actualReplyLanguage : lang;
+                addMessage("JEANNE", replyText, replyLang);
+                setStatus(getLastReplyStatus(replyLang, label));
+                speak(replyText, replyLang);
+            }
+
+            @Override
+            public void onError(String userMessage) {
+                if (isFinishing() || isDestroyed()) return;
+                addMessage("JEANNE", userMessage, lang);
+                setStatus(userMessage);
+                if (!isListening) {
+                    applyOrbState(JeanneOrbView.OrbState.IDLE);
+                    WakeWordCoordinator.resumeIfNeeded(MainActivity.this, isListening, activeUtteranceId, tts != null && tts.isSpeaking());
+                }
+            }
+        });
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        awaitingSystemOverlay = false;
+        AppLanguage lang = pendingImageLang != null ? pendingImageLang : getActiveUiLanguage();
+
+        if (requestCode == REQ_ADD_SAF_FOLDER) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null && safFoldersStore != null) {
+                SafFoldersStore.FolderEntry added = safFoldersStore.addFolder(this, data.getData());
+                if (added != null) {
+                    String okMsg = lang == AppLanguage.ENGLISH
+                        ? ("Added folder: " + added.displayName)
+                        : (lang == AppLanguage.JAPANESE
+                            ? ("フォルダを追加しました: " + added.displayName)
+                            : ("تمت إضافة المجلد: " + added.displayName));
+                    addMessage("JEANNE", okMsg, lang);
+                    setStatus(okMsg);
+                    if (pendingFolderSearchAfterPick != null) {
+                        FileSearchSkill.SearchRequest queued = pendingFolderSearchAfterPick;
+                        pendingFolderSearchAfterPick = null;
+                        runFileSearch(queued, lang);
+                    }
+                }
+            } else {
+                pendingFolderSearchAfterPick = null;
+            }
+            return;
+        }
+
+        if (requestCode == REQ_PICK_IMAGE) {
+            String prompt = pendingImagePrompt != null ? pendingImagePrompt : "";
+            pendingImagePrompt = null;
+            pendingImageLang = null;
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                decodeImageAndAnalyze(data.getData(), "", prompt, lang);
+            }
+            return;
+        }
+
+        if (requestCode == REQ_CAPTURE_IMAGE) {
+            String prompt = pendingImagePrompt != null ? pendingImagePrompt : "";
+            pendingImagePrompt = null;
+            pendingImageLang = null;
+            if (resultCode == RESULT_OK && data != null && data.getExtras() != null) {
+                Object raw = data.getExtras().get("data");
+                if (raw instanceof Bitmap) {
+                    sendImageToVisionAi((Bitmap) raw, prompt, "", lang);
+                }
+            }
+        }
     }
 
     @Override
@@ -2104,7 +3082,9 @@ public class MainActivity extends Activity {
         cancelPendingWakeIntent();
         aiGateway.cancelActive();
         weatherService.cancelActive();
+        dailyBriefingSkill.cancelActive();
         contactsExecutor.shutdownNow();
+        fileSearchExecutor.shutdownNow();
         if (recognizer != null) recognizer.destroy();
 
         if (tts != null) {

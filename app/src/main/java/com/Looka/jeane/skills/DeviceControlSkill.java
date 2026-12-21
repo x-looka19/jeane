@@ -316,7 +316,7 @@ public class DeviceControlSkill implements Skill {
         return fallbackId;
     }
 
-    private String readBatteryStatus(Context context, AppLanguage language) {
+    public static String readBatteryStatusSummary(Context context, AppLanguage language) {
         Intent batteryIntent = null;
         try {
             IntentFilter filter = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
@@ -324,7 +324,7 @@ public class DeviceControlSkill implements Skill {
         } catch (RuntimeException ignored) {}
 
         if (batteryIntent == null) {
-            return text(language,
+            return staticText(language,
                 "تعذر قراءة حالة البطارية حالياً.",
                 "Couldn't read battery status right now.",
                 "現在バッテリー状態を取得できません。");
@@ -342,7 +342,7 @@ public class DeviceControlSkill implements Skill {
         boolean full = status == BatteryManager.BATTERY_STATUS_FULL;
 
         if (percent < 0) {
-            return text(language,
+            return staticText(language,
                 "تعذر تحديد نسبة البطارية.",
                 "Couldn't determine the battery percentage.",
                 "バッテリー残量を特定できませんでした。");
@@ -360,89 +360,91 @@ public class DeviceControlSkill implements Skill {
         return "نسبة البطارية " + percent + "%، " + (charging ? "وتشحن الآن." : "ولا تشحن حالياً.");
     }
 
+    private String readBatteryStatus(Context context, AppLanguage language) {
+        return readBatteryStatusSummary(context, language);
+    }
+
     @SuppressWarnings("deprecation")
-    private String readInternetStatus(Context context, AppLanguage language) {
+    public static int getInternetConnectionType(Context context) {
         try {
             ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
-            if (cm == null) {
-                return text(language,
-                    "تعذر التحقق من حالة الاتصال بالإنترنت.",
-                    "Couldn't check internet status.",
-                    "インターネット接続状態を確認できません。");
-            }
-
-            boolean connected = false;
-            int type = 0; // 1=wifi, 2=cellular, 3=ethernet, 4=other
+            if (cm == null) return -1;
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 Network network = cm.getActiveNetwork();
-                if (network != null) {
-                    NetworkCapabilities caps = cm.getNetworkCapabilities(network);
-                    if (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
-                        connected = true;
-                        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                            type = 1;
-                        } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
-                            type = 2;
-                        } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
-                            type = 3;
-                        } else {
-                            type = 4;
-                        }
-                    }
+                if (network == null) return 0;
+                NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+                if (caps == null || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                    return 0;
                 }
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return 1;
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return 2;
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) return 3;
+                return 4;
             } else {
                 NetworkInfo info = cm.getActiveNetworkInfo();
-                if (info != null && info.isConnected()) {
-                    connected = true;
-                    int netType = info.getType();
-                    if (netType == ConnectivityManager.TYPE_WIFI) {
-                        type = 1;
-                    } else if (netType == ConnectivityManager.TYPE_MOBILE) {
-                        type = 2;
-                    } else if (netType == ConnectivityManager.TYPE_ETHERNET) {
-                        type = 3;
-                    } else {
-                        type = 4;
-                    }
-                }
+                if (info == null || !info.isConnected()) return 0;
+                int netType = info.getType();
+                if (netType == ConnectivityManager.TYPE_WIFI) return 1;
+                if (netType == ConnectivityManager.TYPE_MOBILE) return 2;
+                if (netType == ConnectivityManager.TYPE_ETHERNET) return 3;
+                return 4;
             }
-
-            if (!connected) {
-                return text(language,
-                    "غير متصل بالإنترنت حالياً.",
-                    "You are currently offline.",
-                    "現在インターネットに接続されていません。");
-            }
-
-            if (type == 1) {
-                return text(language,
-                    "متصل بالإنترنت عبر شبكة Wi-Fi.",
-                    "Connected to the internet via Wi-Fi.",
-                    "Wi-Fi経由でインターネットに接続しています。");
-            }
-            if (type == 2) {
-                return text(language,
-                    "متصل بالإنترنت عبر بيانات الهاتف.",
-                    "Connected to the internet via mobile data.",
-                    "モバイルデータ通信でインターネットに接続しています。");
-            }
-            if (type == 3) {
-                return text(language,
-                    "متصل بالإنترنت عبر كابل Ethernet.",
-                    "Connected to the internet via Ethernet.",
-                    "Ethernetでインターネットに接続しています。");
-            }
-            return text(language,
-                "متصل بالإنترنت.",
-                "Connected to the internet.",
-                "インターネットに接続しています。");
         } catch (RuntimeException e) {
-            return text(language,
+            return -1;
+        }
+    }
+
+    public static boolean isInternetConnected(Context context) {
+        return getInternetConnectionType(context) > 0;
+    }
+
+    public static String readInternetStatusSummary(Context context, AppLanguage language) {
+        int type = getInternetConnectionType(context);
+        if (type < 0) {
+            return staticText(language,
                 "تعذر التحقق من حالة الاتصال بالإنترنت.",
                 "Couldn't check internet status.",
                 "インターネット接続状態を確認できません。");
         }
+        if (type == 0) {
+            return staticText(language,
+                "غير متصل بالإنترنت حالياً.",
+                "You are currently offline.",
+                "現在インターネットに接続されていません。");
+        }
+        if (type == 1) {
+            return staticText(language,
+                "متصل بالإنترنت عبر شبكة Wi-Fi.",
+                "Connected to the internet via Wi-Fi.",
+                "Wi-Fi経由でインターネットに接続しています。");
+        }
+        if (type == 2) {
+            return staticText(language,
+                "متصل بالإنترنت عبر بيانات الهاتف.",
+                "Connected to the internet via mobile data.",
+                "モバイルデータ通信でインターネットに接続しています。");
+        }
+        if (type == 3) {
+            return staticText(language,
+                "متصل بالإنترنت عبر كابل Ethernet.",
+                "Connected to the internet via Ethernet.",
+                "Ethernetでインターネットに接続しています。");
+        }
+        return staticText(language,
+            "متصل بالإنترنت.",
+            "Connected to the internet.",
+            "インターネットに接続しています。");
+    }
+
+    private String readInternetStatus(Context context, AppLanguage language) {
+        return readInternetStatusSummary(context, language);
+    }
+
+    private static String staticText(AppLanguage language, String ar, String en, String ja) {
+        if (language == AppLanguage.ENGLISH) return en;
+        if (language == AppLanguage.JAPANESE) return ja;
+        return ar;
     }
 
     private String openWifiPanel(Context context, AppLanguage language) {

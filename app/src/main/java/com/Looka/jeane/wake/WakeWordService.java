@@ -24,6 +24,7 @@ import android.util.Log;
 import com.Looka.jeane.MainActivity;
 import com.Looka.jeane.R;
 import com.Looka.jeane.core.AppLanguage;
+import com.Looka.jeane.widget.JeanneWidgetProvider;
 import java.util.ArrayList;
 
 /**
@@ -515,6 +516,7 @@ public class WakeWordService extends Service {
         Intent state = new Intent(ACTION_STATE_CHANGED);
         state.setPackage(getPackageName());
         sendBroadcast(state);
+        JeanneWidgetProvider.refreshAll(this);
     }
 
     @Override

@@ -50,6 +50,15 @@ public class LanguageManager {
         }
     }
 
+    public void setManualLanguage(AppLanguage lang) {
+        manualLanguage = lang;
+        if (lang != null) {
+            lastDetected = lang;
+        } else {
+            advancedAutoSwitchEnabled = true;
+        }
+    }
+
     public String getModeButtonLabel() {
         if (manualLanguage == null) {
             return "اللغة: تلقائي  •  عربي / EN / 日本語";

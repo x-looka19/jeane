@@ -1,5 +1,6 @@
 package com.Looka.jeane.ai;
 
+import android.graphics.Bitmap;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
@@ -53,6 +54,7 @@ public class FirebaseAiGateway implements AiGateway {
     private static final long PRIMARY_TIMEOUT_MS = 25000L;
     private static final long FALLBACK_TIMEOUT_MS = 35000L;
     private static final int MAX_HISTORY_MESSAGES = 16;
+    private static final int MAX_IMAGE_DIM_PX = 1024;
 
     private static final Pattern TRANSIENT_HTTP_STATUS = Pattern.compile("\\b(?:429|503|504)\\b");
     private static final Pattern NON_TRANSIENT_HTTP_STATUS = Pattern.compile("\\b(?:400|401|403)\\b");
@@ -223,6 +225,275 @@ public class FirebaseAiGateway implements AiGateway {
             Log.e(TAG, "Failed to initialize primary Firebase AI model", t);
             deliverError(requestId, callback, buildUserError(t, targetLang));
         }
+    }
+
+    @Override
+    public void askWithImage(final Bitmap bitmap, final String prompt, final AiCallback callback) {
+        AppLanguage inferred = AppLanguage.detectFromText(prompt, activeLanguage);
+        askWithImage(bitmap, prompt, inferred, callback);
+    }
+
+    @Override
+    public void askWithImage(
+        final Bitmap bitmap,
+        final String prompt,
+        final AppLanguage language,
+        final AiCallback callback
+    ) {
+        final AppLanguage targetLang = language != null ? language : activeLanguage;
+        if (bitmap == null || bitmap.isRecycled()) {
+            deliverError(requestCounter.incrementAndGet(), callback, buildEmptyImageError(targetLang));
+            return;
+        }
+
+        cancelActive();
+        synchronized (this) {
+            if (targetLang != activeLanguage) {
+                activeLanguage = targetLang;
+                primaryModel = null;
+                fallbackModel = null;
+            }
+        }
+        final int requestId = requestCounter.incrementAndGet();
+        final String cleanPrompt = (prompt != null && !prompt.trim().isEmpty())
+            ? prompt.trim()
+            : buildDefaultImagePrompt(targetLang, currentMode);
+
+        // Downscale off the main thread so large photos never cause UI jank.
+        callbackExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                if (requestId != requestCounter.get()) {
+                    return;
+                }
+                final Bitmap prepared;
+                try {
+                    prepared = scaleBitmapIfNeeded(bitmap, MAX_IMAGE_DIM_PX);
+                } catch (Throwable t) {
+                    Log.e(TAG, "Failed to scale bitmap for vision request", t);
+                    deliverError(requestId, callback, buildEmptyImageError(targetLang));
+                    return;
+                }
+                if (requestId != requestCounter.get()) {
+                    return;
+                }
+                try {
+                    GenerativeModel model = getPrimaryModel();
+                    runImageAttempt(
+                        requestId,
+                        model,
+                        PRIMARY_TIMEOUT_MS,
+                        false,
+                        prepared,
+                        cleanPrompt,
+                        targetLang,
+                        callback
+                    );
+                } catch (Throwable t) {
+                    Log.e(TAG, "Failed to initialize primary Firebase AI vision model", t);
+                    deliverError(requestId, callback, buildUserError(t, targetLang));
+                }
+            }
+        });
+    }
+
+    private void runImageAttempt(
+        final int requestId,
+        final GenerativeModel model,
+        final long timeoutMs,
+        final boolean isFallback,
+        final Bitmap bitmap,
+        final String promptText,
+        final AppLanguage targetLang,
+        final AiCallback callback
+    ) {
+        if (requestId != requestCounter.get()) {
+            return;
+        }
+
+        final AtomicBoolean completed = new AtomicBoolean(false);
+        final Content userContent = new Content.Builder()
+            .setRole("user")
+            .addImage(bitmap)
+            .addText(promptText)
+            .build();
+
+        final ListenableFuture<GenerateContentResponse> future;
+        try {
+            GenerativeModelFutures modelFutures = GenerativeModelFutures.from(model);
+            future = modelFutures.generateContent(userContent);
+        } catch (Throwable t) {
+            if (!isFallback && isTransientFailure(t)) {
+                Log.w(TAG, "Primary vision model failed immediately; falling back", t);
+                startImageFallback(requestId, bitmap, promptText, targetLang, callback);
+                return;
+            }
+            Log.e(TAG, "Failed to start vision request", t);
+            deliverError(requestId, callback, buildUserError(t, targetLang));
+            return;
+        }
+
+        boolean cancelledBeforeRegister;
+        synchronized (this) {
+            cancelledBeforeRegister = (requestId != requestCounter.get());
+            if (!cancelledBeforeRegister) {
+                activeFuture = future;
+            }
+        }
+        if (cancelledBeforeRegister) {
+            future.cancel(true);
+            return;
+        }
+
+        final ScheduledFuture<?> timeoutTask = timeoutExecutor.schedule(new Runnable() {
+            @Override
+            public void run() {
+                if (requestId != requestCounter.get()) {
+                    return;
+                }
+                if (!completed.compareAndSet(false, true)) {
+                    return;
+                }
+                future.cancel(true);
+                if (!isFallback) {
+                    Log.w(TAG, "Primary vision model timed out after " + timeoutMs + "ms; falling back to " + FALLBACK_MODEL);
+                    startImageFallback(requestId, bitmap, promptText, targetLang, callback);
+                } else {
+                    Log.e(TAG, "Fallback vision model timed out after " + timeoutMs + "ms");
+                    deliverError(requestId, callback, buildTimeoutError(targetLang));
+                }
+            }
+        }, timeoutMs, TimeUnit.MILLISECONDS);
+
+        boolean cancelledBeforeTimeout;
+        synchronized (this) {
+            cancelledBeforeTimeout = (requestId != requestCounter.get());
+            if (!cancelledBeforeTimeout) {
+                activeTimeout = timeoutTask;
+            }
+        }
+        if (cancelledBeforeTimeout) {
+            timeoutTask.cancel(false);
+            future.cancel(true);
+            return;
+        }
+
+        Futures.addCallback(future, new FutureCallback<GenerateContentResponse>() {
+            @Override
+            public void onSuccess(GenerateContentResponse result) {
+                timeoutTask.cancel(false);
+                if (requestId != requestCounter.get()) {
+                    return;
+                }
+                if (!completed.compareAndSet(false, true)) {
+                    return;
+                }
+                clearActiveRefs(future, timeoutTask);
+
+                String reply = result != null ? result.getText() : null;
+                if (reply == null || reply.trim().isEmpty()) {
+                    deliverError(requestId, callback, buildEmptyReplyError(targetLang));
+                    return;
+                }
+
+                final String cleanReply = reply.trim();
+                appendHistory("[Image] " + promptText, cleanReply);
+                AppLanguage replyLang = AppLanguage.detectFromText(cleanReply, targetLang);
+                deliverSuccess(requestId, callback, cleanReply, replyLang);
+            }
+
+            @Override
+            public void onFailure(Throwable t) {
+                timeoutTask.cancel(false);
+                if (requestId != requestCounter.get()) {
+                    return;
+                }
+                if (!completed.compareAndSet(false, true)) {
+                    return;
+                }
+                clearActiveRefs(future, timeoutTask);
+
+                if (!isFallback && isTransientFailure(t)) {
+                    Log.w(TAG, "Primary vision model hit transient error; falling back to " + FALLBACK_MODEL, t);
+                    startImageFallback(requestId, bitmap, promptText, targetLang, callback);
+                    return;
+                }
+
+                Log.e(TAG, "Firebase AI vision failed (fallback=" + isFallback + ")", t);
+                deliverError(requestId, callback, buildUserError(t, targetLang));
+            }
+        }, callbackExecutor);
+    }
+
+    private void startImageFallback(
+        final int requestId,
+        final Bitmap bitmap,
+        final String promptText,
+        final AppLanguage targetLang,
+        final AiCallback callback
+    ) {
+        if (requestId != requestCounter.get()) {
+            return;
+        }
+        try {
+            GenerativeModel model = getFallbackModel();
+            runImageAttempt(
+                requestId,
+                model,
+                FALLBACK_TIMEOUT_MS,
+                true,
+                bitmap,
+                promptText,
+                targetLang,
+                callback
+            );
+        } catch (Throwable t) {
+            Log.e(TAG, "Failed to initialize fallback Firebase AI vision model", t);
+            deliverError(requestId, callback, buildUserError(t, targetLang));
+        }
+    }
+
+    private static Bitmap scaleBitmapIfNeeded(Bitmap src, int maxDimPx) {
+        int width = src.getWidth();
+        int height = src.getHeight();
+        if (width <= 0 || height <= 0) {
+            return src;
+        }
+        int largest = Math.max(width, height);
+        if (largest <= maxDimPx) {
+            return src;
+        }
+        float scale = ((float) maxDimPx) / ((float) largest);
+        int targetW = Math.max(1, Math.round(width * scale));
+        int targetH = Math.max(1, Math.round(height * scale));
+        return Bitmap.createScaledBitmap(src, targetW, targetH, true);
+    }
+
+    private String buildEmptyImageError(AppLanguage language) {
+        if (language == AppLanguage.ENGLISH) return "Couldn't read that image. Please try another one.";
+        if (language == AppLanguage.JAPANESE) return "画像を読み込めませんでした。別の画像をお試しください。";
+        return "تعذر قراءة الصورة. جرّب اختيار أو التقاط صورة أخرى.";
+    }
+
+    private String buildDefaultImagePrompt(AppLanguage language, AssistantMode mode) {
+        if (mode == AssistantMode.CODE_REVIEW) {
+            if (language == AppLanguage.ENGLISH) return "Analyze any code or technical error shown in this image and suggest fixes concisely.";
+            if (language == AppLanguage.JAPANESE) return "この画像のコードやエラーを分析し、修正案を簡潔に教えてください。";
+            return "حلّل الكود أو الخطأ الظاهر في هذه الصورة واقترح الحل باختصار.";
+        }
+        if (mode == AssistantMode.TRANSLATE) {
+            if (language == AppLanguage.ENGLISH) return "Extract and translate the text visible in this image cleanly.";
+            if (language == AppLanguage.JAPANESE) return "この画像の文字を読み取って自然に翻訳してください。";
+            return "استخرج النص الظاهر في هذه الصورة وترجمه بشكل واضح ومباشر.";
+        }
+        if (mode == AssistantMode.EXPLAIN) {
+            if (language == AppLanguage.ENGLISH) return "Explain what is shown in this image step by step clearly.";
+            if (language == AppLanguage.JAPANESE) return "この画像の内容を分かりやすく順番に説明してください。";
+            return "اشرح محتوى هذه الصورة خطوة بخطوة وبأسلوب مبسط.";
+        }
+        if (language == AppLanguage.ENGLISH) return "Describe and explain what is in this image clearly and concisely.";
+        if (language == AppLanguage.JAPANESE) return "この画像に何が写っているか、簡潔に分かりやすく説明してください。";
+        return "اشرح محتوى هذه الصورة بوضوح وباختصار.";
     }
 
     private void runAttempt(

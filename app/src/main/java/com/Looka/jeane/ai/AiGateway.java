@@ -1,5 +1,6 @@
 package com.Looka.jeane.ai;
 
+import android.graphics.Bitmap;
 import com.Looka.jeane.core.AppLanguage;
 import com.Looka.jeane.core.AssistantMode;
 
@@ -15,6 +16,10 @@ public interface AiGateway {
     }
 
     void ask(String userMessage, AppLanguage language, AiCallback callback);
+
+    void askWithImage(Bitmap bitmap, String prompt, AiCallback callback);
+
+    void askWithImage(Bitmap bitmap, String prompt, AppLanguage language, AiCallback callback);
 
     void setMemoryContext(String contextSummary);
 

@@ -2,4 +2,5 @@
 <resources>
     <string name="app_name">JEANNE</string>
     <string name="hello_world">Welcome to JEANNE</string>
+    <string name="widget_description">JEANNE quick voice &amp; status widget</string>
 </resources>
